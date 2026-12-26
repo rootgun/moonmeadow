@@ -261,18 +261,18 @@ load):
 
 | Frame (pixels) | Typical terminal | Mean render |
 | --- | --- | --- |
-| 120×72 | 120×36 cells | 2.1–3.2 ms (≈310–480 fps) |
-| 160×80 | 160×40 cells | 2.9–4.4 ms (≈230–350 fps) |
-| 240×120 | 240×60 cells | 5.8–8.5 ms (≈120–175 fps) |
-| 320×160 | 320×80 cells | 9.9–14.3 ms (≈70–100 fps) |
+| 120×72 | 120×36 cells | 2.2–3.4 ms (≈290–460 fps) |
+| 160×80 | 160×40 cells | 3.1–4.7 ms (≈210–320 fps) |
+| 240×120 | 240×60 cells | 6.2–9.1 ms (≈110–160 fps) |
+| 320×160 | 320×80 cells | 10.7–14.8 ms (≈67–93 fps) |
 
 The live loop targets 30–60 fps by default (`--fps`, default 60), so frame
 time is comfortably below budget even on large terminals; the full live path
-(render + half-block conversion + diff encode) measures ≈3.0 ms/frame at
-160×80 and ≈6.0 ms/frame at 240×120, emitting ≈16–36 KB/frame of ANSI while
+(render + half-block conversion + diff encode) measures ≈3.2 ms/frame at
+160×80 and ≈6.4 ms/frame at 240×120, emitting ≈16–36 KB/frame of ANSI while
 grass and light are moving (unchanged frames emit zero bytes). The ignored
 release perf test (`cargo test --release --test perf -- --ignored --nocapture`)
-reports ≈4 ms median at 160×80 (≈240 fps).
+reports ≈4.2 ms median at 160×80 (≈240 fps).
 
 ### Project agents
 
