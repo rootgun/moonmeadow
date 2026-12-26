@@ -30,7 +30,10 @@ impl Rng {
         (self.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
     }
 
-    /// Two independent uniform floats in `[0, 1)` from one 64-bit draw.
+    /// Two independent uniform floats in `[0, 1]` from one 64-bit draw.
+    ///
+    /// Each 32-bit half is scaled directly in `f32`; with probability ~2⁻²⁵ per
+    /// half a value can round up to exactly `1.0`. Callers clamp where needed.
     #[inline]
     pub(crate) fn next_pair(&mut self) -> (f32, f32) {
         let v = self.next_u64();

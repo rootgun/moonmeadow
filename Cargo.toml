@@ -6,6 +6,8 @@ rust-version = "1.99"
 description = "Procedural live terminal animation: twin red crescents over a wind-blown, glowing night meadow"
 license = "MIT"
 repository = "https://github.com/rootgun/moonmeadow"
+keywords = ["terminal", "tui", "animation", "procedural", "graphics"]
+categories = ["command-line-utilities", "graphics"]
 default-run = "moonmeadow"
 
 [dependencies]
