@@ -1,8 +1,11 @@
-//! The night meadow: growth, wind, blades, light pool, specks and pollen.
+//! The night meadow: growth, wind, blades, plumes, glints and light pool.
 //!
 //! Everything is accumulated additively in linear light into the internal
 //! supersampled HDR buffer. Geometry is expressed in "height units" (1 hu =
 //! frame height) so that the composition is resolution independent.
+//!
+//! There are deliberately no round splats in the meadow: every sparkle is a
+//! thin, elongated glint or a barb of a grass plume aligned with the blade.
 
 use super::noise::{clamp, fbm2, lerp, smoothstep, time_phase, value_noise};
 use super::rng::{Rng, mix64};
@@ -17,36 +20,35 @@ pub(crate) const GROWTH_SECONDS: f32 = 6.0;
 const WIND_PERIOD: f32 = 4.0;
 /// Period of the travelling pool of light in seconds.
 const POOL_PERIOD: f32 = 1.9;
-/// Period used for pollen drift and twinkles in seconds.
-const MOTE_PERIOD: f32 = 40.0;
 
 // Look / density tuning constants.
-const N_BLADES: f32 = 620.0;
-const LMAX_HU: f32 = 0.155;
-const EMIT_BLADE: f32 = 0.166;
-const EMIT_SPECK: f32 = 0.50;
-const EMIT_MOTE: f32 = 0.65;
-const GROUND_G: f32 = 0.0105;
-const HAZE_G: f32 = 0.011;
+const N_FRINGE_BLADES: f32 = 320.0;
+const N_UNDER_BLADES: f32 = 820.0;
+const N_MAIN_BLADES: f32 = 600.0;
+const LMAX_HU: f32 = 0.205;
+const UNDER_EMIT: f32 = 0.52;
+const EMIT_BLADE: f32 = 0.085;
+const GROUND_G: f32 = 0.0088;
+const HAZE_G: f32 = 0.012;
 const TIP_MIN_HU: f32 = 0.52;
-const SPECK_FRACTION: f32 = 0.11;
-const RIM_G: f32 = 0.010;
+const RIM_G: f32 = 0.006;
+const PLUME_FRACTION: f32 = 0.46;
+const GLINT_FRACTION: f32 = 0.30;
 
 const BLADE_SALT: u64 = 0x51A7_3C1D_9B2E_4F05;
 const HORIZON_SALT: u64 = 0x2F6E_1A8B_7C4D_3311;
-const MOTE_SALT: u64 = 0x7C3F_9E21_5A8D_0067;
 
 /// Horizon silhouette y (in height units) at normalized x `u`.
 ///
-/// Slightly higher (smaller y) at the far left/right edges than in the middle,
-/// with a couple of gentle seed-varied undulations: y ≈ 0.655–0.694.
+/// Organic, seed-varied rolling hills: y ≈ 0.65–0.74 with a mean around 0.70.
 #[inline]
 pub(crate) fn horizon_at(u: f32, ph1: f32, ph2: f32) -> f32 {
-    let h = 0.682 - 0.0120 * (TAU * (u + 0.03 * ph1)).cos()
-        + 0.0070 * (TAU * (2.0 * u + 0.18 + 0.33 * ph1)).cos()
-        + 0.0040 * (TAU * (3.0 * u + 0.42 + 0.27 * ph2)).sin()
-        + 0.0025 * (TAU * (5.0 * u + 0.61 + 0.40 * ph1)).sin();
-    clamp(h, 0.652, 0.714)
+    let h = 0.698 - 0.0180 * (TAU * (u + 0.03 * ph1)).cos()
+        + 0.0110 * (TAU * (2.0 * u + 0.18 + 0.33 * ph1)).cos()
+        + 0.0070 * (TAU * (3.0 * u + 0.42 + 0.27 * ph2)).sin()
+        + 0.0045 * (TAU * (5.0 * u + 0.61 + 0.40 * ph1)).sin()
+        + 0.0025 * (TAU * (8.0 * u + 0.23 + 0.57 * ph2)).sin();
+    clamp(h, 0.655, 0.738)
 }
 
 /// Normalized growth time: `t <= 0` maps to 0, `1.0` is full maturity.
@@ -126,32 +128,34 @@ fn gust(u: f32, s: f32, tw: f32, dir: f32, ph: f32) -> f32 {
 #[inline]
 pub(crate) fn pool_at(xu: f32, s: f32, pfrac: f32, lp: f32) -> (f32, f32) {
     if lp <= 0.0 {
-        return (1.0, 0.65);
+        return (1.0, 0.60);
     }
     let ph = TAU * pfrac;
     let p0 = 0.5 + 0.5 * (ph - 0.50).cos(); // 1 at the bright phase, 0 at dim
+    let sw = smoothstep(0.52, 0.98, s);
 
-    // Broad foreground band drifting around the right-centre of the field.
-    let cx = 0.665 + 0.075 * (ph - 0.50).cos();
-    let dx = (xu - cx) / 0.205;
+    // Broad foreground band drifting across the right-centre of the field.
+    let cx = 0.660 + 0.075 * (ph - 0.50).cos();
+    let dx = (xu - cx) / 0.235;
     let b1 = (-dx * dx).exp();
-    let sw = smoothstep(0.25, 0.85, s);
 
     // Secondary ridge hugging the horizon, out of phase with the main band.
-    let rcx = 0.66 + 0.07 * (ph + 0.9).cos();
-    let drx = (xu - rcx) / 0.20;
-    let ds = (s - 0.14) / 0.22;
+    let rcx = 0.655 + 0.075 * (ph + 1.6).cos();
+    let drx = (xu - rcx) / 0.24;
+    let ds = (s - 0.10) / 0.16;
     let ridge = (-drx * drx).exp() * (-ds * ds).exp();
 
-    let b1w = b1 * (0.55 + 0.65 * p0) * (0.42 + 0.58 * sw);
-    let ridgew = ridge * (0.72 + 0.48 * (1.0 - p0));
-    let glow_w = 0.20 * (0.55 + 0.45 * sw);
+    let b1w = b1 * (0.44 + 0.78 * p0) * (0.30 + 0.70 * sw);
+    let ridgew = ridge * (0.20 + 5.10 * (1.0 - p0));
+    let glow_w = 0.10 * (0.5 + 0.5 * sw);
 
-    let x = b1w + ridgew + glow_w * p0 + 0.08;
-    let band = clamp(b1w * 1.30 + ridgew * 1.05, 0.0, 1.4);
-    let global = 0.82 + 0.27 * p0;
-    let factor = global * (1.0 + lp * 1.12 * (x - 0.36));
-    (clamp(factor, 0.15, 3.0), band)
+    let x = (b1w + ridgew + glow_w * p0 + 0.05).max(0.14);
+    let band = clamp(b1w * 1.25 + ridgew * 0.42, 0.0, 1.4);
+    let global = 0.75 + 0.33 * p0;
+    // Let the dim upper field sit lower than the luminous foreground.
+    let base_w = 0.80 + 0.22 * sw;
+    let factor = global * (base_w + lp * 1.60 * (x - 0.44));
+    (clamp(factor, 0.12, 6.2), band)
 }
 
 /// Internal HDR target for additive splats.
@@ -248,40 +252,20 @@ impl FrameBuf<'_> {
             }
         }
     }
+}
 
-    /// Additive gaussian dot.
-    #[inline]
-    fn splat_dot(&mut self, c: (f32, f32), sigma: f32, col: [f32; 3]) {
-        let (cx, cy) = c;
-        let iw = self.iw;
-        let ih = self.ih;
-        let rad = 3.0 * sigma;
-        let x_lo = ((cx - rad - 0.5).floor() as i32).max(0);
-        let x_hi = ((cx + rad - 0.5).ceil() as i32).min(iw as i32 - 1);
-        let y_lo = ((cy - rad - 0.5).floor() as i32).max(0);
-        let y_hi = ((cy + rad - 0.5).ceil() as i32).min(ih as i32 - 1);
-        if x_lo > x_hi || y_lo > y_hi {
-            return;
-        }
-        let inv = 1.0 / (2.0 * sigma * sigma);
-        let rad2 = rad * rad;
-        let buf = &mut *self.buf;
-        for yi in y_lo..=y_hi {
-            let dy = yi as f32 + 0.5 - cy;
-            let row = yi as usize * iw;
-            for xi in x_lo..=x_hi {
-                let dx = xi as f32 + 0.5 - cx;
-                let d2 = dx * dx + dy * dy;
-                if d2 < rad2 {
-                    let w = (-d2 * inv).exp();
-                    let idx = (row + xi as usize) * 3;
-                    buf[idx] += col[0] * w;
-                    buf[idx + 1] += col[1] * w;
-                    buf[idx + 2] += col[2] * w;
-                }
-            }
-        }
-    }
+/// Point and unit tangent at parameter `q` along a blade polyline.
+#[inline]
+fn poly_point(pts: &[(f32, f32)], n_seg: usize, q: f32) -> (f32, f32, f32, f32) {
+    let x = clamp(q, 0.0, 1.0) * n_seg as f32;
+    let k = (x.floor() as usize).min(n_seg.saturating_sub(1));
+    let f = x - k as f32;
+    let (ax, ay) = pts[k];
+    let (bx, by) = pts[k + 1];
+    let dx = bx - ax;
+    let dy = by - ay;
+    let inv = 1.0 / (dx * dx + dy * dy).sqrt().max(1e-4);
+    (ax + dx * f, ay + dy * f, dx * inv, dy * inv)
 }
 
 /// Draw the whole meadow into `hdr` (internal supersampled resolution).
@@ -310,8 +294,6 @@ pub(crate) fn draw_grass(
         0.0
     };
     let pfrac = time_phase(t, POOL_PERIOD);
-    let mfrac = time_phase(t, MOTE_PERIOD);
-    let t40 = mfrac * MOTE_PERIOD;
 
     let tnorm = growth_time(t, p);
     let cov_frame = coverage_at(tnorm);
@@ -346,13 +328,23 @@ pub(crate) fn draw_grass(
     );
 
     // ---- Blades -----------------------------------------------------------
-    let n_blades = (N_BLADES * p.density * (w_hu / 2.0)).round() as usize;
-    let n_blades = n_blades.clamp(24, 6000);
+    // Three layers: a wispy fringe hugging the horizon, a dense understory of
+    // short turf blades, and tall wind-swept main blades carrying long arcs,
+    // feathery plumes and elongated glints.
+    let layer_scale = p.density * (w_hu / 2.0);
+    let n_fringe = (N_FRINGE_BLADES * layer_scale).round() as usize;
+    let n_under = (N_UNDER_BLADES * layer_scale).round() as usize;
+    let n_main = (N_MAIN_BLADES * layer_scale).round() as usize;
+    let n_total = (n_fringe + n_under + n_main).clamp(32, 14_000);
+    let n_fringe_eff = n_fringe.min(n_total);
+    let n_under_end = (n_fringe + n_under).min(n_total);
     let mut rng = Rng::new(mix64(seed ^ BLADE_SALT));
-    let mut pts = [(0.0f32, 0.0f32); 8];
+    let mut pts = [(0.0f32, 0.0f32); 10];
     let tip_floor = TIP_MIN_HU * ih_f;
 
-    for _ in 0..n_blades {
+    for idx in 0..n_total {
+        let fringe = idx < n_fringe_eff;
+        let under = !fringe && idx < n_under_end;
         let rx = rng.next_f32();
         let rs = rng.next_f32();
         let r_len = rng.next_f32();
@@ -368,19 +360,27 @@ pub(crate) fn draw_grass(
         let r_w = rng.next_f32();
         let r_fl = rng.next_f32();
         let r_fl2 = rng.next_f32();
-        let r_speck = rng.next_f32();
-        let r_sb = rng.next_f32();
+        let r_plume = rng.next_f32();
+        let r_glint = rng.next_f32();
         let r_blue = rng.next_f32();
+        let r_b2 = rng.next_f32();
+        let r_b3 = rng.next_f32();
 
         let xu = rx;
-        let s_top = -0.022 + 1.072 * rs;
+        let s_top = if fringe {
+            -0.026 + 0.300 * rs
+        } else if under {
+            -0.006 + 1.045 * rs
+        } else {
+            -0.022 + 1.085 * rs
+        };
         let s = clamp(s_top, 0.0, 1.0);
         let col_i = ((xu * iw_f) as usize).min(iw - 1);
         let hpx = hcols[col_i];
         let x0 = xu * iw_f;
         let y0 = hpx + s_top * (ih_f - hpx);
 
-        let f = 0.16 + 0.84 * s.powf(1.20);
+        let f = 0.20 + 0.80 * s.powf(1.15);
         let g = blade_growth(tnorm, xu, s, rd, ru);
 
         // Wind fields.
@@ -396,31 +396,83 @@ pub(crate) fn draw_grass(
             + 0.38 * (TAU * (5.0 * dir * tw + r_fl2)).sin();
 
         let young_lean = 0.35 + 0.65 * g;
+        let lean_scale = if fringe {
+            0.84
+        } else if under {
+            0.78
+        } else {
+            1.0
+        };
         let theta0 =
-            (0.40 * p.wind_bias + 0.42 * (r_lean * 2.0 - 1.0) + p.wind_sway * 0.46 * g_root)
-                * young_lean;
-        let mut curl_ind = 0.16 + 1.05 * r_curl;
+            (0.44 * p.wind_bias + 0.46 * (r_lean * 2.0 - 1.0) + p.wind_sway * 0.46 * g_root)
+                * young_lean
+                * lean_scale;
+        let mut curl_ind = 0.20 + 1.15 * r_curl;
         if r_flip < 0.18 {
-            curl_ind *= -0.75; // counter-curling blades
+            curl_ind *= -0.70; // counter-curling blades
         }
-        let sway_t = p.wind_sway * 0.72 * g_tip;
+        let sway_t = p.wind_sway * 0.78 * g_tip;
         let flut = p.wind_sway * 0.18 * flutter;
-        let dtheta =
-            (curl_ind + 0.35 * p.wind_bias + sway_t + flut) * (0.20 + 0.80 * g) * (0.65 + 0.35 * f);
+        let curl_scale = if fringe {
+            0.78
+        } else if under {
+            0.72
+        } else {
+            1.0
+        };
+        let dtheta = (curl_ind + 0.40 * p.wind_bias + sway_t + flut)
+            * (0.20 + 0.80 * g)
+            * (0.62 + 0.38 * f)
+            * curl_scale;
+        let shape_scale = if fringe {
+            0.62
+        } else if under {
+            0.50
+        } else {
+            1.0
+        };
         let s_amp = (r_sc * 2.0 - 1.0)
-            * 0.66
+            * 0.74
             * (0.90 + 0.25 * p.wind_sway.min(2.0))
             * (0.30 + 0.70 * g)
-            * (0.6 + 0.4 * f);
-        let hook = (r_hook * 2.0 - 1.0) * 0.55 * (0.30 + 0.70 * g) * (0.5 + 0.5 * f);
+            * (0.6 + 0.4 * f)
+            * shape_scale;
+        let hook = (r_hook * 2.0 - 1.0) * 0.62 * (0.30 + 0.70 * g) * (0.5 + 0.5 * f) * shape_scale;
 
         // Geometry.
-        let l = LMAX_HU * f * p.grass_height * (0.72 + 0.56 * r_len) * (0.24 + 0.76 * g) * ih_f;
-        if l < 0.35 {
+        let len_rand = if fringe {
+            0.68 * (0.70 + 0.65 * r_len)
+        } else if under {
+            0.42 * (0.70 + 0.65 * r_len)
+        } else {
+            0.70 + 0.60 * r_len
+        };
+        let len_grow = if fringe || under {
+            0.30 + 0.70 * g
+        } else {
+            0.24 + 0.76 * g
+        };
+        let l = LMAX_HU * f * p.grass_height * len_rand * len_grow * ih_f;
+        if l < 0.32 {
             continue;
         }
-        let r0 = ((0.0019 + 0.0042 * f) * (0.75 + 0.55 * r_w) * ih_f).max(0.40);
-        let n_seg = ((l / 4.2).round() as usize).clamp(2, 7);
+        let width_layer = if under { 0.92 } else { 1.0 };
+        let r0 = ((0.0040 + 0.0024 * f) * (0.72 + 0.58 * r_w) * width_layer * ih_f).max(0.42);
+        let seg_px = if fringe {
+            3.6
+        } else if under {
+            4.4
+        } else {
+            3.8
+        };
+        let max_seg = if fringe {
+            5
+        } else if under {
+            4
+        } else {
+            8
+        };
+        let n_seg = ((l / seg_px).round() as usize).clamp(2, max_seg);
 
         pts[0] = (x0, y0);
         let step = l / n_seg as f32;
@@ -444,85 +496,130 @@ pub(crate) fn draw_grass(
         }
 
         // Emission & colour.
-        let e_base = 0.055 + 1.40 * r_bright.powf(3.2);
-        let d_fac = 0.34 + 0.90 * s.powf(0.9);
+        let e_base = if fringe {
+            0.070 + 1.50 * r_bright.powf(3.0)
+        } else if under {
+            0.10 + 0.95 * r_bright.powf(2.4)
+        } else {
+            0.050 + 1.60 * r_bright.powf(3.2)
+        };
+        let d_fac = if fringe {
+            0.74 + 0.28 * s
+        } else {
+            0.58 + 0.68 * s.powf(0.9)
+        };
         let g_fac = 0.22 + 0.78 * g.powf(1.35);
         let (pool_f, band) = pool_at(xu, s, pfrac, p.light_pool);
         // Blades catch a little more light as gust fronts sweep through them.
-        let gust_light = 0.86 + 0.30 * g_root;
-        let e_tot = e_base * d_fac * g_fac * p.glow * EMIT_BLADE * pool_f * gust_light;
-        let r_ratio = (0.038 + 0.105 * r_tint * r_tint) * (0.65 + 0.35 * g);
-        let b_ratio = 0.0025 + 0.006 * r_blue * r_blue;
+        let gust_light = 0.86 + 0.28 * g_root;
+        let layer_emit = if fringe {
+            0.86
+        } else if under {
+            UNDER_EMIT
+        } else {
+            1.0
+        };
+        // Lift the foreground so the bottom rows of the carpet stay luminous.
+        let fg_lift = if fringe {
+            1.0
+        } else {
+            0.72 + 0.68 * smoothstep(0.55, 0.98, s)
+        };
+        let e_tot = e_base
+            * d_fac
+            * g_fac
+            * p.glow
+            * EMIT_BLADE
+            * pool_f
+            * gust_light
+            * layer_emit
+            * fg_lift;
+        let band_fg = if fringe {
+            band
+        } else {
+            band * (0.35 + 0.65 * smoothstep(0.25, 0.85, s))
+        };
+        let layer_tint = if under { 0.80 } else { 1.0 };
+        let r_ratio = (0.038 + 0.098 * r_tint * r_tint)
+            * (0.65 + 0.35 * g)
+            * (0.86 + 0.62 * band)
+            * layer_tint;
+        let b_ratio = 0.0022 + 0.0055 * r_blue * r_blue;
 
         for k in 0..n_seg {
             let q = (k as f32 + 0.5) / n_seg as f32;
-            let prof = 0.62 + 0.50 * q;
-            let tipwarm = 1.0 + 0.22 * q * q * q;
+            let prof = 0.58 + 0.40 * q + 0.40 * q * q * q * q * q;
+            let tipwarm = 1.0 + 0.34 * q * q * q;
             let inten = e_tot * prof;
             let col = [inten * r_ratio * tipwarm, inten, inten * b_ratio];
-            let rr = r0 * (1.04 - 0.44 * q);
+            let rr = (r0 * (1.04 - 0.46 * q)).max(0.42);
             fb.splat_segment(pts[k], pts[k + 1], rr, col, (k == 0, k == n_seg - 1));
         }
 
-        // Glowing seed head / dew drop near the tip of some mature blades.
-        if r_speck < SPECK_FRACTION {
-            let ignite = smoothstep(0.58, 0.97, g);
-            if ignite > 0.002 {
-                let prev = pts[n_seg - 1];
-                let tip = pts[n_seg];
-                let sx = lerp(prev.0, tip.0, 0.90);
-                let sy = lerp(prev.1, tip.1, 0.90);
-                let e_sp = (0.70 + 1.30 * r_sb)
-                    * ignite
-                    * (0.35 + 1.15 * band)
-                    * p.glow
-                    * (0.50 + 0.50 * d_fac)
-                    * EMIT_SPECK;
-                let sz = (r_sb * 3.1).fract();
-                let sig = ((0.0045 + 0.0030 * sz) * (0.65 + 0.35 * f) * ih_f).max(0.52);
-                // Most specks are warm yellow-green; a rare few are pale cream.
-                let cream = (r_sb * 7.3).fract() < 0.10;
-                let (sr, sb) = if cream { (0.50, 0.30) } else { (0.21, 0.008) };
-                fb.splat_dot((sx, sy), sig, [e_sp * sr, e_sp, e_sp * sb]);
+        if under {
+            continue;
+        }
+
+        // Feathery seed plume / ear: several short barbs along the upper stem,
+        // angled forward toward the tip on alternating sides.
+        let plume_grow = smoothstep(0.28, 0.85, g);
+        if !fringe && r_plume < PLUME_FRACTION && plume_grow > 0.02 {
+            let nb = 2 + (r_b3 * 2.99) as usize; // 2..=4 barbs
+            let side0 = if r_b2 < 0.5 { 1.0 } else { -1.0 };
+            for j in 0..nb {
+                let fj = (j as f32 + 0.6) / (nb as f32 + 0.4);
+                let qj = 0.66 + 0.34 * fj;
+                let (px, py, tx, ty) = poly_point(&pts, n_seg, qj);
+                let ang = ty.atan2(tx);
+                let side = if j % 2 == 0 { side0 } else { -side0 };
+                let frac = (r_b2 * (j as f32 * 2.7 + 1.3)).fract();
+                let bang = ang + side * (0.42 + 0.42 * frac);
+                let blen = l * (0.075 + 0.070 * frac) * (1.05 - 0.35 * fj) * plume_grow;
+                if blen < 0.35 {
+                    continue;
+                }
+                let rr_loc = (r0 * (1.04 - 0.46 * qj) * 0.68).max(0.42);
+                let e_b = e_tot * (0.62 + 0.35 * qj) * (0.55 + 0.60 * frac) * plume_grow;
+                let col = [e_b * r_ratio * 1.35, e_b, e_b * b_ratio];
+                let bn = (px + blen * bang.cos(), py + blen * bang.sin());
+                fb.splat_segment((px, py), bn, rr_loc, col, (true, true));
             }
         }
-    }
 
-    // ---- Drifting pollen / spore motes --------------------------------------
-    let n_motes = ((20.0 * (w_hu / 2.0)).round() as usize).clamp(0, 400);
-    let appear = smoothstep(0.20, 0.90, cov_frame);
-    if n_motes > 0 && appear > 0.0 && p.glow > 0.0 {
-        let mut mrng = Rng::new(mix64(seed ^ MOTE_SALT));
-        const Y_LO: f32 = 0.675;
-        const Y_SPAN: f32 = 0.36;
-        for _ in 0..n_motes {
-            let x0 = mrng.next_f32();
-            let yb = mrng.next_f32();
-            let vx_r = mrng.next_signed();
-            let vy_r = mrng.next_f32();
-            let k_r = mrng.next_f32();
-            let ph_r = mrng.next_f32();
-            let e_r = mrng.next_f32();
-            let sig_r = mrng.next_f32();
-
-            let vy = 0.010 + 0.022 * vy_r;
-            let vx = p.wind_bias * 0.008 + vx_r * 0.010;
-            let yhu = Y_LO + (yb * Y_SPAN - vy * t40).rem_euclid(Y_SPAN);
-            let xu = (x0 + vx * t40).rem_euclid(1.0);
-            let s_m = clamp((yhu - 0.66) / 0.34, 0.0, 1.0);
-            let (pool_f, band) = pool_at(xu, s_m, pfrac, p.light_pool);
-            let k = (3.0 + k_r * 5.0).floor();
-            let wave = 0.5 + 0.5 * (TAU * (k * mfrac + ph_r)).sin();
-            let twk = 0.32 + 0.68 * wave * wave.sqrt();
-            let e = (0.55 + 1.05 * e_r)
-                * twk
-                * (0.50 + 0.75 * band)
-                * (0.45 + 0.55 * pool_f)
-                * p.glow
-                * appear
-                * EMIT_MOTE;
-            let sig = ((0.0026 + 0.0028 * sig_r) * ih_f).max(0.55);
-            fb.splat_dot((xu * iw_f, yhu * ih_f), sig, [e * 0.52, e, e * 0.12]);
+        // Elongated glint: a brighter sliver along the blade's own tangent
+        // (never a round dot), peaking where the light pool passes.
+        let glint_grow = if fringe {
+            smoothstep(0.40, 0.88, g)
+        } else {
+            smoothstep(0.45, 0.92, g)
+        };
+        let glint_thresh = if fringe { 0.40 } else { GLINT_FRACTION };
+        if r_glint < glint_thresh && glint_grow > 0.01 {
+            let r1 = (r_b2 * 3.7 + 0.31).fract();
+            let r2 = (r_b3 * 5.3 + 0.17).fract();
+            let (ga, gb) = if r1 < 0.62 {
+                // Along the last segment, from ~25% to the tip.
+                let tip = pts[n_seg];
+                let prev = pts[n_seg - 1];
+                ((lerp(prev.0, tip.0, 0.25), lerp(prev.1, tip.1, 0.25)), tip)
+            } else {
+                // Along the outer upper curve (the previous segment).
+                let k = n_seg.saturating_sub(2);
+                let a = pts[k];
+                let b = pts[k + 1];
+                (
+                    (lerp(a.0, b.0, 0.18), lerp(a.1, b.1, 0.18)),
+                    (lerp(a.0, b.0, 0.94), lerp(a.1, b.1, 0.94)),
+                )
+            };
+            let e_gl = e_tot * (1.30 + 1.20 * r2) * glint_grow * (0.78 + 0.60 * band_fg) * 1.22;
+            let rr_gl = (r0 * 0.82).max(0.42);
+            let col = [
+                e_gl * (r_ratio * 1.45 + 0.040),
+                e_gl,
+                e_gl * (b_ratio + 0.0015),
+            ];
+            fb.splat_segment(ga, gb, rr_gl, col, (true, true));
         }
     }
 }
@@ -544,7 +641,7 @@ fn fill_ground(
     let glow_g = 0.25 + 0.75 * p.glow;
     let cov_g = 0.16 + 0.84 * cov.powf(1.1);
     let cov_h = cov.powf(1.5);
-    let haze_scale = (0.022 * ih_f).max(0.35);
+    let haze_scale = (0.018 * ih_f).max(0.35);
     let buf = &mut *fb.buf;
 
     for y in 0..ih {
@@ -558,33 +655,37 @@ fn fill_ground(
                 let s = clamp(dy / (ih_f - hpx).max(1e-3), 0.0, 1.0);
                 let n1 = fbm2(u * 3.4 + offs[0], s * 2.6 + offs[1]);
                 let n2 = value_noise(u * 14.0 + offs[2], s * 11.0 + offs[3]);
-                let blotch = 0.52 + 0.72 * n1 + 0.32 * (n2 - 0.5);
-                let depth = 0.70 + 0.52 * s * (0.55 + 0.45 * s.sqrt());
+                let blotch = 0.62 + 0.58 * n1 + 0.25 * (n2 - 0.5);
+                let depth = 0.70 + 0.50 * s * (0.55 + 0.45 * s.sqrt());
                 let (pf, band) = pool_at(u, s, pfrac, p.light_pool);
                 let mut g = GROUND_G * blotch * depth * pf * glow_g * cov_g;
-                // Soft lit rim along the top of the field, strongest in the pool.
-                let rim = (-s / 0.050).exp()
-                    * (0.30 + 1.0 * band)
-                    * (0.55 + 0.65 * value_noise(u * 19.0 + offs[2], 0.37 + offs[3]));
-                g += RIM_G * rim * cov.powf(1.2) * glow_g * pf.min(1.6) * 0.75;
-                buf[idx] += g * 0.060;
+                // Patchy lit rim along the top of the field, strongest in the pool.
+                let rim = (-s / 0.045).exp()
+                    * (0.25 + 0.90 * band)
+                    * (0.35 + 0.90 * value_noise(u * 23.0 + offs[2], 0.37 + offs[3]));
+                g += RIM_G * rim * cov.powf(1.2) * glow_g * pf.min(1.6) * 0.80;
+                buf[idx] += g * 0.055;
                 buf[idx + 1] += g;
                 buf[idx + 2] += g * 0.012;
             } else {
-                let xr = -dy / haze_scale;
-                if xr < 3.3 && cov_h > 0.0 {
+                // Faint dark-green ridge silhouette with a height that breathes
+                // along the horizon.
+                let hs =
+                    haze_scale * (0.55 + 0.85 * value_noise(u * 6.3 + offs[0], 11.3 + offs[1]));
+                let xr = -dy / hs;
+                if xr < 3.4 && cov_h > 0.0 {
                     let hz = (-xr).exp();
-                    let n = fbm2(u * 5.5 + offs[0], 0.37 + offs[1]);
+                    let n = fbm2(u * 4.6 + offs[0], 0.37 + offs[1]);
                     let (pf, _) = pool_at(u, 0.03, pfrac, p.light_pool);
                     let g = HAZE_G
                         * hz
-                        * (0.30 + 0.95 * n)
+                        * (0.25 + 1.05 * n)
                         * cov_h
                         * glow_g
                         * (0.65 + 0.35 * pf.min(1.5));
-                    buf[idx] += g * 0.055;
+                    buf[idx] += g * 0.050;
                     buf[idx + 1] += g;
-                    buf[idx + 2] += g * 0.015;
+                    buf[idx + 2] += g * 0.012;
                 }
             }
         }
@@ -598,7 +699,6 @@ mod tests {
 
     #[test]
     fn coverage_endpoints_and_monotonicity() {
-        let p = SceneParams::default();
         assert_eq!(coverage_at(0.0), 0.0);
         assert_eq!(coverage_at(-1.0), 0.0);
         assert_eq!(coverage_at(0.95), 1.0);
@@ -614,7 +714,6 @@ mod tests {
             );
             prev = c;
         }
-        let _ = p;
     }
 
     #[test]
@@ -645,7 +744,7 @@ mod tests {
     }
 
     #[test]
-    fn blade_growth_bounds_and_late_ignition() {
+    fn blade_growth_bounds() {
         let tn = 0.5;
         for &(xu, s) in &[(0.0, 1.0), (0.5, 0.5), (1.0, 0.0)] {
             let g = blade_growth(tn, xu, s, 0.5, 0.5);
@@ -679,34 +778,47 @@ mod tests {
             let u = i as f32 / 100.0;
             for &(p1, p2) in &[(0.0, 0.0), (0.37, 0.81), (0.9, 0.2)] {
                 let h = horizon_at(u, p1, p2);
-                assert!((0.652..=0.714).contains(&h), "horizon {h} out of band");
+                assert!((0.655..=0.738).contains(&h), "horizon {h} out of band");
             }
         }
     }
 
     #[test]
     fn pool_light_is_bounded_and_uniform_when_off() {
-        assert_eq!(pool_at(0.5, 0.5, 0.3, 0.0), (1.0, 0.65));
+        assert_eq!(pool_at(0.5, 0.5, 0.3, 0.0), (1.0, 0.60));
         let mut mn = f32::INFINITY;
         let mut mx = f32::NEG_INFINITY;
         for t in 0..=10 {
             for u in 0..=10 {
                 for s in 0..=10 {
                     let (f, b) = pool_at(u as f32 / 10.0, s as f32 / 10.0, t as f32 / 10.0, 1.0);
-                    assert!((0.15..=3.0).contains(&f));
+                    assert!((0.12..=6.2).contains(&f));
                     assert!((0.0..=1.4).contains(&b));
                     mn = mn.min(f);
                     mx = mx.max(f);
                 }
             }
         }
-        assert!(mx - mn > 1.0, "light pool should create real contrast");
+        assert!(mx - mn > 1.5, "light pool should create real contrast");
         // Stronger light_pool => at least as much contrast.
         let (lo, _) = pool_at(0.7, 0.8, 0.08, 0.0);
         let (mid, _) = pool_at(0.7, 0.8, 0.08, 1.0);
         let (hi, _) = pool_at(0.7, 0.8, 0.08, 2.0);
         assert_eq!(lo, 1.0);
         assert!(hi > mid && mid > 1.0);
+    }
+
+    #[test]
+    fn poly_point_tracks_blade_polyline() {
+        let pts = [(0.0, 0.0), (0.0, -4.0), (4.0, -4.0)];
+        let (x, y, tx, ty) = poly_point(&pts, 2, 0.0);
+        assert!((x - 0.0).abs() < 1e-5 && (y - 0.0).abs() < 1e-5);
+        assert!((tx - 0.0).abs() < 1e-5 && (ty + 1.0).abs() < 1e-5);
+        let (x, y, tx, ty) = poly_point(&pts, 2, 0.75);
+        assert!((x - 2.0).abs() < 1e-5 && (y + 4.0).abs() < 1e-5);
+        assert!((tx - 1.0).abs() < 1e-5 && ty.abs() < 1e-5);
+        let (x, y, _, _) = poly_point(&pts, 2, 2.0);
+        assert!((x - 4.0).abs() < 1e-5 && (y + 4.0).abs() < 1e-5);
     }
 
     #[test]

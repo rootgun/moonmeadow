@@ -30,12 +30,6 @@ impl Rng {
         (self.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
     }
 
-    /// Uniform float in `[-1, 1)`.
-    #[inline]
-    pub(crate) fn next_signed(&mut self) -> f32 {
-        self.next_f32() * 2.0 - 1.0
-    }
-
     /// Uniform float in `[lo, hi)`.
     #[inline]
     pub(crate) fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -96,8 +90,6 @@ mod tests {
         for _ in 0..10_000 {
             let f = r.next_f32();
             assert!((0.0..1.0).contains(&f), "f32 out of range: {f}");
-            let s = r.next_signed();
-            assert!((-1.0..1.0).contains(&s), "signed out of range: {s}");
             let g = r.range(-2.5, 4.0);
             assert!((-2.5..4.0).contains(&g), "range out of range: {g}");
         }
