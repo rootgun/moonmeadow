@@ -1,10 +1,12 @@
 //! Help overlay: keymap list and a short description of the current scene.
 
+use std::fmt::Write as _;
+
 use crate::params::SceneParams;
 use crate::term::Cell;
 
 use super::layout::{
-    ACCENT, DIM, LABEL, PANEL_BG, RowPainter, VALUE, centered_rect, draw_panel_frame,
+    ACCENT, DIM, FmtBuf, LABEL, PANEL_BG, RowPainter, VALUE, centered_rect, draw_panel_frame,
 };
 
 /// Preferred panel size in cells.
@@ -29,36 +31,25 @@ pub fn maturity_seconds(scene: &SceneParams) -> f32 {
     }
 }
 
-enum HelpLine {
-    Blank,
-    Key(&'static str, &'static str),
-    Info(String),
-    Footer(&'static str),
-}
-
-fn help_lines(view: &HelpView<'_>) -> Vec<HelpLine> {
-    let maturity = maturity_seconds(view.scene);
-    let about = format!(
-        "seed {} · preset {} · maturity ~{:.1}s",
-        view.seed, view.preset_label, maturity
-    );
-    vec![
-        HelpLine::Blank,
-        HelpLine::Key("q / Ctrl+C", "quit"),
-        HelpLine::Key("space", "pause / resume"),
-        HelpLine::Key("g", "regrow the meadow"),
-        HelpLine::Key("r", "new seed"),
-        HelpLine::Key("s", "settings"),
-        HelpLine::Key("?", "help"),
-        HelpLine::Key("Esc", "close overlay"),
-        HelpLine::Key("w", "save config (in settings)"),
-        HelpLine::Blank,
-        HelpLine::Info(about),
-        HelpLine::Info("twin red crescents over a glowing, wind-blown meadow.".to_string()),
-        HelpLine::Blank,
-        HelpLine::Footer("Esc close · s settings"),
-    ]
-}
+/// Key rows shown in the help panel, in order (rendered on lines 1..=8).
+const KEY_ROWS: [(&str, &str); 8] = [
+    ("q / Ctrl+C", "quit"),
+    ("space", "pause / resume"),
+    ("g", "regrow the meadow"),
+    ("r", "new seed"),
+    ("s", "settings"),
+    ("?", "help"),
+    ("Esc", "close overlay"),
+    ("w", "save config (in settings)"),
+];
+const ABOUT_LINE: &str = "twin red crescents over a glowing, wind-blown meadow.";
+const FOOTER_LINE: &str = "Esc close · s settings";
+/// Row indices inside the panel's content area.
+const ABOUT_ROW: u16 = 10;
+const ABOUT_LINE_ROW: u16 = 11;
+const FOOTER_ROW: u16 = 13;
+/// Total content lines (2 borders + 14 = the 16-row preferred panel).
+const CONTENT_ROWS: u16 = 14;
 
 /// Paint the help overlay onto `cells` (`cols × rows`).
 pub fn draw(cells: &mut [Cell], cols: u16, rows: u16, view: &HelpView<'_>) {
@@ -92,43 +83,48 @@ pub fn draw(cells: &mut [Cell], cols: u16, rows: u16, view: &HelpView<'_>) {
         0
     };
 
-    let lines = help_lines(view);
-    for (i, line) in lines.iter().enumerate() {
-        let i = i as u16;
-        if i >= inner_h {
-            break;
-        }
+    // Format the dynamic scene line on the stack: no per-frame allocations.
+    let mut about_buf = FmtBuf::<96>::new();
+    let maturity = maturity_seconds(view.scene);
+    let _ = write!(
+        about_buf,
+        "seed {} · preset {} · maturity ~{:.1}s",
+        view.seed, view.preset_label, maturity
+    );
+    let about = about_buf.as_str();
+
+    let visible_rows = inner_h.min(CONTENT_ROWS);
+    for i in 0..visible_rows {
         let y = inner_y + i;
-        match line {
-            HelpLine::Blank => {}
-            HelpLine::Key(key, desc) => {
-                if key_w > 0 {
-                    // One column before the description stays blank.
-                    let key_limit = content_x + key_w.saturating_sub(1);
-                    {
-                        let mut kp = RowPainter::new(cells, cols, y, content_x, key_limit);
-                        kp.write(key, ACCENT, PANEL_BG);
-                    }
-                    let mut dp = RowPainter::new(cells, cols, y, content_x + key_w, limit);
-                    dp.write(desc, VALUE, PANEL_BG);
-                } else {
-                    let key_w = content_w.saturating_sub(4).max(1).min(content_w);
-                    {
-                        let mut kp = RowPainter::new(cells, cols, y, content_x, content_x + key_w);
-                        kp.write(key, ACCENT, PANEL_BG);
-                    }
-                    let mut dp = RowPainter::new(cells, cols, y, content_x + key_w + 1, limit);
-                    dp.write(desc, VALUE, PANEL_BG);
+        if (1..=KEY_ROWS.len() as u16).contains(&i) {
+            let (key, desc) = KEY_ROWS[(i - 1) as usize];
+            if key_w > 0 {
+                // One column before the description stays blank.
+                let key_limit = content_x + key_w.saturating_sub(1);
+                {
+                    let mut kp = RowPainter::new(cells, cols, y, content_x, key_limit);
+                    kp.write(key, ACCENT, PANEL_BG);
                 }
+                let mut dp = RowPainter::new(cells, cols, y, content_x + key_w, limit);
+                dp.write(desc, VALUE, PANEL_BG);
+            } else {
+                let tiny_key_w = content_w.saturating_sub(4).max(1).min(content_w);
+                {
+                    let mut kp = RowPainter::new(cells, cols, y, content_x, content_x + tiny_key_w);
+                    kp.write(key, ACCENT, PANEL_BG);
+                }
+                let mut dp = RowPainter::new(cells, cols, y, content_x + tiny_key_w + 1, limit);
+                dp.write(desc, VALUE, PANEL_BG);
             }
-            HelpLine::Info(text) => {
-                let mut p = RowPainter::new(cells, cols, y, content_x, limit);
-                p.write(text, LABEL, PANEL_BG);
-            }
-            HelpLine::Footer(text) => {
-                let mut p = RowPainter::new(cells, cols, y, content_x, limit);
-                p.write(text, DIM, PANEL_BG);
-            }
+        } else if i == ABOUT_ROW {
+            let mut p = RowPainter::new(cells, cols, y, content_x, limit);
+            p.write(about, LABEL, PANEL_BG);
+        } else if i == ABOUT_LINE_ROW {
+            let mut p = RowPainter::new(cells, cols, y, content_x, limit);
+            p.write(ABOUT_LINE, LABEL, PANEL_BG);
+        } else if i == FOOTER_ROW {
+            let mut p = RowPainter::new(cells, cols, y, content_x, limit);
+            p.write(FOOTER_LINE, DIM, PANEL_BG);
         }
     }
 }
@@ -304,20 +300,16 @@ mod tests {
     }
 
     #[test]
-    fn help_lines_are_ascii_or_allowed_single_width_glyphs() {
-        let scene = SceneParams::default();
-        let v = HelpView {
-            seed: 1337,
-            preset_label: "Reference",
-            scene: &scene,
-        };
-        for line in help_lines(&v) {
-            let text = match line {
-                HelpLine::Blank => String::new(),
-                HelpLine::Key(k, d) => format!("{k}{d}"),
-                HelpLine::Info(s) => s,
-                HelpLine::Footer(s) => s.to_string(),
-            };
+    fn help_text_is_ascii_or_allowed_single_width_glyphs() {
+        let mut about = FmtBuf::<96>::new();
+        let _ = write!(
+            about,
+            "seed {} · preset Reference · maturity ~{:.1}s",
+            1337u64, 6.0f32
+        );
+        let mut texts: Vec<&str> = KEY_ROWS.iter().flat_map(|(k, d)| [*k, *d]).collect();
+        texts.extend([ABOUT_LINE, FOOTER_LINE, about.as_str()]);
+        for text in texts {
             for ch in text.chars() {
                 assert!(
                     ch.is_ascii() || ch == '·',

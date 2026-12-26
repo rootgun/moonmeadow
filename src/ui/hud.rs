@@ -1,9 +1,11 @@
 //! One-row status bar drawn on the last terminal row when the HUD is on and
 //! no overlay is open.
 
+use std::fmt::Write as _;
+
 use crate::term::Cell;
 
-use super::layout::{ACCENT, DIM, LABEL, PANEL_BG, RED, RowPainter, VALUE};
+use super::layout::{ACCENT, DIM, FmtBuf, LABEL, PANEL_BG, RED, RowPainter, VALUE};
 
 /// Compact key hints shown at the right end of the HUD when there is room.
 pub const HINTS: &str = "s settings · ? help · q quit";
@@ -30,10 +32,17 @@ pub fn draw(cells: &mut [Cell], cols: u16, rows: u16, view: &HudView) {
         clear.fill_remaining(' ', PANEL_BG, PANEL_BG);
     }
 
+    // Stack formatting keeps the per-frame HUD free of heap allocations.
     let t = view.t.max(0.0);
-    let seed_text = view.seed.to_string();
-    let t_text = format!("{t:.1}s");
-    let fps_text = view.fps.to_string();
+    let mut seed_buf = FmtBuf::<24>::new();
+    let mut t_buf = FmtBuf::<24>::new();
+    let mut fps_buf = FmtBuf::<12>::new();
+    let _ = write!(seed_buf, "{}", view.seed);
+    let _ = write!(t_buf, "{t:.1}s");
+    let _ = write!(fps_buf, "{}", view.fps);
+    let seed_text = seed_buf.as_str();
+    let t_text = t_buf.as_str();
+    let fps_text = fps_buf.as_str();
     const BADGE: &str = " paused ";
     // Normally the paused badge follows the fps segment. If the terminal is
     // too narrow for that, move it right after the brand so it stays visible
@@ -58,12 +67,12 @@ pub fn draw(cells: &mut [Cell], cols: u16, rows: u16, view: &HudView) {
             p.write(BADGE, PANEL_BG, RED);
         }
         p.write(" seed ", LABEL, PANEL_BG);
-        p.write(&seed_text, VALUE, PANEL_BG);
+        p.write(seed_text, VALUE, PANEL_BG);
         p.write(" · ", DIM, PANEL_BG);
         p.write("t ", LABEL, PANEL_BG);
-        p.write(&t_text, VALUE, PANEL_BG);
+        p.write(t_text, VALUE, PANEL_BG);
         p.write(" · ", DIM, PANEL_BG);
-        p.write(&fps_text, VALUE, PANEL_BG);
+        p.write(fps_text, VALUE, PANEL_BG);
         p.write(" fps", LABEL, PANEL_BG);
         if view.paused && badge_after_fps {
             p.write(" ", PANEL_BG, PANEL_BG);

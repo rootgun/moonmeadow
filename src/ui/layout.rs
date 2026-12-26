@@ -4,6 +4,8 @@
 //! there is no terminal I/O. All painters clip against the grid bounds so tiny
 //! viewports (even 1×1) never panic.
 
+use std::fmt::Write as _;
+
 use crate::frame::Rgb;
 use crate::term::Cell;
 
@@ -28,6 +30,50 @@ pub const SLIDER_FILL: Rgb = Rgb::new(0x55, 0x94, 0x50);
 pub const TRACK: Rgb = Rgb::new(0x2b, 0x4a, 0x3a);
 /// Footer hints / separators (#5c7a68).
 pub const DIM: Rgb = Rgb::new(0x5c, 0x7a, 0x68);
+
+/// Small stack buffer for allocation-free formatting through
+/// [`std::fmt::Write`], used on the per-frame overlay hot path.
+pub struct FmtBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> FmtBuf<N> {
+    pub const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Borrow the formatted text (empty if a write overflowed the buffer).
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+}
+
+impl<const N: usize> Default for FmtBuf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize> std::fmt::Write for FmtBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > N {
+            return Err(std::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
+    }
+}
 
 /// A rectangle in cell coordinates (`right`/`bottom` are exclusive).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -82,13 +128,27 @@ pub fn put(cells: &mut [Cell], cols: u16, rows: u16, x: u16, y: u16, cell: Cell)
 
 /// Fill `rect` with `cell`, clipped to `cols × rows`.
 pub fn fill_rect(cells: &mut [Cell], cols: u16, rows: u16, rect: Rect, cell: Cell) {
-    let x0 = rect.x.min(cols);
-    let x1 = rect.right().min(cols);
-    let y0 = rect.y.min(rows);
-    let y1 = rect.bottom().min(rows);
+    let cols_us = cols as usize;
+    if cols_us == 0 {
+        return;
+    }
+    let x0 = rect.x.min(cols) as usize;
+    let x1 = rect.right().min(cols) as usize;
+    let y0 = rect.y.min(rows) as usize;
+    let y1 = rect.bottom().min(rows) as usize;
+    if x0 >= x1 {
+        return;
+    }
     for y in y0..y1 {
-        for x in x0..x1 {
-            put(cells, cols, rows, x, y, cell);
+        let start = y * cols_us;
+        if start >= cells.len() {
+            break;
+        }
+        let end = (start + cols_us).min(cells.len());
+        let row = &mut cells[start..end];
+        let stop = x1.min(row.len());
+        if x0 < stop {
+            row[x0..stop].fill(cell);
         }
     }
 }
@@ -96,9 +156,8 @@ pub fn fill_rect(cells: &mut [Cell], cols: u16, rows: u16, rect: Rect, cell: Cel
 /// A clipped, single-row text painter. Each glyph advances exactly one column;
 /// only single-width glyphs are ever passed to it.
 pub struct RowPainter<'a> {
-    cells: &'a mut [Cell],
-    cols: u16,
-    y: u16,
+    /// The addressed row, truncated to the painter's right limit.
+    row: &'a mut [Cell],
     x: u16,
     limit: u16,
 }
@@ -107,11 +166,14 @@ impl<'a> RowPainter<'a> {
     /// Create a painter on row `y` covering columns `x..limit` (clipped to the
     /// grid width).
     pub fn new(cells: &'a mut [Cell], cols: u16, y: u16, x: u16, limit: u16) -> Self {
+        let cols_us = cols as usize;
         let limit = limit.min(cols);
+        let start = (y as usize).saturating_mul(cols_us).min(cells.len());
+        let avail = (cells.len() - start).min(cols_us);
+        let row = &mut cells[start..start + avail];
+        let limit = limit.min(avail as u16);
         Self {
-            cells,
-            cols,
-            y,
+            row: &mut row[..limit as usize],
             x: x.min(limit),
             limit,
         }
@@ -133,34 +195,34 @@ impl<'a> RowPainter<'a> {
     }
 
     /// Emit one cell and advance.
+    #[inline]
     pub fn put(&mut self, cell: Cell) {
-        if self.x >= self.limit {
-            return;
+        if self.x < self.limit {
+            self.row[self.x as usize] = cell;
+            self.x += 1;
         }
-        let idx = self.y as usize * self.cols as usize + self.x as usize;
-        if let Some(slot) = self.cells.get_mut(idx) {
-            *slot = cell;
-        }
-        self.x += 1;
     }
 
     /// Write `text` (one column per `char`) clipped to the right limit.
     pub fn write(&mut self, text: &str, fg: Rgb, bg: Rgb) {
+        let mut x = self.x as usize;
         for ch in text.chars() {
-            if self.x >= self.limit {
+            if x >= self.row.len() {
                 break;
             }
-            self.put(Cell::glyph(ch, fg, bg));
+            self.row[x] = Cell::glyph(ch, fg, bg);
+            x += 1;
         }
+        self.x = x as u16;
     }
 
     /// Write `count` copies of `ch`, clipped to the right limit.
     pub fn fill(&mut self, count: u16, ch: char, fg: Rgb, bg: Rgb) {
-        for _ in 0..count {
-            if self.x >= self.limit {
-                break;
-            }
-            self.put(Cell::glyph(ch, fg, bg));
+        let start = self.x as usize;
+        let end = (start + count as usize).min(self.row.len());
+        if start < end {
+            self.row[start..end].fill(Cell::glyph(ch, fg, bg));
+            self.x = end as u16;
         }
     }
 
@@ -297,16 +359,25 @@ pub fn slider_filled(value: f32, range: (f32, f32), width: u16) -> u16 {
     filled.min(width as u32) as u16
 }
 
+/// Format a slider value into a stack buffer with two decimals; `signed`
+/// prefixes a `+` for non-negative values (`wind_bias`).
+pub fn format_value_into(value: f32, signed: bool, buf: &mut FmtBuf<16>) -> &str {
+    // Normalise -0.0 so it never prints as "-0.00".
+    let value = if value == 0.0 { 0.0 } else { value };
+    buf.clear();
+    let _ = if signed {
+        write!(buf, "{value:+.2}")
+    } else {
+        write!(buf, "{value:.2}")
+    };
+    buf.as_str()
+}
+
 /// Format a slider value with two decimals; `signed` prefixes a `+` for
 /// non-negative values (`wind_bias`).
 pub fn format_value(value: f32, signed: bool) -> String {
-    // Normalise -0.0 so it never prints as "-0.00".
-    let value = if value == 0.0 { 0.0 } else { value };
-    if signed {
-        format!("{value:+.2}")
-    } else {
-        format!("{value:.2}")
-    }
+    let mut buf = FmtBuf::<16>::new();
+    format_value_into(value, signed, &mut buf).to_string()
 }
 
 #[cfg(test)]

@@ -12,7 +12,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 
 use crate::config::{Config, MAX_FPS, MIN_FPS};
 use crate::params::{Preset, SceneParams};
-use crate::term::{Cell, DiffEncoder, frame_to_cells};
+use crate::term::{Cell, DiffEncoder, frame_to_cells_into};
 use crate::ui;
 use crate::ui::layout::PANEL_BG;
 use crate::ui::settings::{HUD_ROW, PRESET_ROW, SETTINGS_ROWS, SLIDERS};
@@ -190,29 +190,57 @@ impl App {
     /// Paint overlay/HUD on top of cells derived from `frame` and return an
     /// encoded diff against the previously displayed grid.
     pub fn redraw(&mut self) -> Vec<u8> {
+        let mut cells = Vec::new();
+        let mut out = Vec::new();
+        self.redraw_into(&mut cells, &mut out);
+        out
+    }
+
+    /// Allocation-free live path: render the scene, compose it (plus the
+    /// active overlay or HUD) into the reusable `cells` buffer and encode the
+    /// diff into the reusable `out` buffer. `out` is cleared first; both
+    /// buffers keep their capacity across calls, so steady-state frames do not
+    /// allocate (apart from the scene's own frame buffer). Returns `true` when
+    /// `out` holds updated ANSI bytes.
+    pub fn redraw_into(&mut self, cells: &mut Vec<Cell>, out: &mut Vec<u8>) -> bool {
         let frame = crate::render(self.local_t, self.seed, &self.scene);
-        let cells = self.compose(&frame);
+        self.compose_into(cells, &frame);
         if self.encoder.cols() != self.cols || self.encoder.rows() != self.rows {
             self.encoder.resize(self.cols, self.rows);
         }
-        self.encoder.encode(&cells)
+        self.encoder.encode_swap(cells, out)
     }
 
     /// Convert `frame` to half-block cells sized exactly `cols × rows`, then
     /// paint the active overlay (or the HUD when no overlay is open).
     pub fn compose(&self, frame: &crate::Frame) -> Vec<Cell> {
+        let mut cells = Vec::new();
+        self.compose_into(&mut cells, frame);
+        cells
+    }
+
+    /// Like [`App::compose`], but reuses the caller's `cells` allocation.
+    pub fn compose_into(&self, cells: &mut Vec<Cell>, frame: &crate::Frame) {
         let cols = self.cols;
         let rows = self.rows;
+        frame_to_cells_into(frame, cells);
         let want = cols as usize * rows as usize;
-        let mut cells = frame_to_cells(frame);
         if cells.len() != want {
             cells.resize(want, Cell::blank(PANEL_BG));
         }
+        self.draw_overlay(cells.as_mut_slice());
+    }
+
+    /// Paint the active overlay (or the HUD when no overlay is open) onto a
+    /// `cols × rows` cell grid.
+    fn draw_overlay(&self, grid: &mut [Cell]) {
+        let cols = self.cols;
+        let rows = self.rows;
         match self.overlay {
             Overlay::None => {
                 if self.hud {
                     ui::hud::draw(
-                        &mut cells,
+                        grid,
                         cols,
                         rows,
                         &ui::hud::HudView {
@@ -230,7 +258,7 @@ impl App {
                     error: s.error,
                 });
                 ui::settings::draw(
-                    &mut cells,
+                    grid,
                     cols,
                     rows,
                     &ui::settings::SettingsView {
@@ -244,7 +272,7 @@ impl App {
             }
             Overlay::Help => {
                 ui::help::draw(
-                    &mut cells,
+                    grid,
                     cols,
                     rows,
                     &ui::help::HelpView {
@@ -255,7 +283,6 @@ impl App {
                 );
             }
         }
-        cells
     }
 
     /// Handle one key event and report what the event loop should do.
@@ -514,67 +541,147 @@ fn apply_event(app: &mut App, ev: Event, dirty: &mut bool, clear: &mut bool) -> 
     false
 }
 
+/// Compute the next frame deadline for a fixed-rate scheduler.
+///
+/// * `base` is the deadline that was due, or `None` for the first frame.
+/// * `after` is the time at which the frame finished rendering.
+///
+/// If the frame finished before its deadline (`after < base`, e.g. a
+/// key-triggered early redraw), the deadline is kept so the cadence is not
+/// shifted. Otherwise the next slot strictly after `after` is returned:
+/// deadlines stay anchored to the original grid and any missed slots are
+/// skipped, so a slow frame never causes a catch-up spiral.
+fn next_deadline(base: Option<Instant>, interval: Duration, after: Instant) -> Instant {
+    if interval.is_zero() {
+        return after;
+    }
+    match base {
+        Some(base) if after < base => base,
+        Some(base) => {
+            let step = interval.as_nanos().max(1);
+            let elapsed = after.duration_since(base).as_nanos();
+            let slots = (elapsed / step).min(u32::MAX as u128 - 1) as u32 + 1;
+            base.checked_add(interval.saturating_mul(slots))
+                .unwrap_or_else(|| after + interval)
+        }
+        None => after + interval,
+    }
+}
+
+/// While frames are scheduled at least ~50 fps, key-driven redraws that land
+/// close to the next deadline are folded into that frame (at most one frame of
+/// input latency) so holding a key never causes burst renders or uneven
+/// pacing. Below ~50 fps (or when paused) input redraws happen immediately
+/// when they are further than this window from the next frame.
+const DIRTY_FOLD_WINDOW: Duration = Duration::from_millis(20);
+
 /// Run the live event loop. The caller must already hold a [`TerminalGuard`]
 /// (`crate::term::TerminalGuard`).
 ///
-/// Time advances from a real monotonic clock only while unpaused (each step
-/// capped); frames are redrawn at most at the target fps, except that any key
-/// that changes state triggers an immediate redraw. While paused the loop
-/// polls with a 50 ms timeout and only redraws on state changes.
+/// Frames are scheduled against absolute deadlines at the target fps (not
+/// "fps after the previous frame finished"), so rendering and output time do
+/// not lower the frame rate while they fit in the budget. Missed deadlines are
+/// skipped instead of accumulating. State changes (keys, resize) mark the
+/// frame dirty: while running they are folded into an imminent scheduled frame
+/// (always the case at 60 fps) or redrawn immediately when the next deadline
+/// is farther away; while paused they redraw immediately. Paused idle polls
+/// with a 50 ms timeout and redraws nothing. Cell grids, ANSI byte buffers and
+/// the stdout lock are reused for the lifetime of the loop.
 pub fn run(mut app: App) -> io::Result<()> {
     let mut dirty = true;
     let mut clear = false;
     let mut last_tick = Instant::now();
-    let mut last_draw: Option<Instant> = None;
+    let mut next_due: Option<Instant> = None;
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut out: Vec<u8> = Vec::new();
+    let stdout = io::stdout();
+    let mut stdout = stdout.lock();
 
     loop {
-        let interval = frame_interval(app.fps);
-        let timeout = if app.paused {
-            Duration::from_millis(50)
-        } else {
-            match last_draw {
-                Some(t) => interval.saturating_sub(t.elapsed()),
-                None => Duration::ZERO,
-            }
-        };
+        // Advance scene time from the real clock (capped step, frozen when
+        // paused).
+        let now = Instant::now();
+        let dt = now.duration_since(last_tick).as_secs_f32();
+        last_tick = now;
+        app.advance(dt);
 
-        let mut quit = false;
-        if poll_event(timeout)? {
-            let mut pending = vec![read_event()?];
-            while poll_event(Duration::ZERO)? {
-                pending.push(read_event()?);
-            }
-            for ev in pending {
-                if apply_event(&mut app, ev, &mut dirty, &mut clear) {
-                    quit = true;
-                    break;
+        let interval = frame_interval(app.fps);
+        let due = !app.paused
+            && match next_due {
+                Some(due) => now >= due,
+                None => true,
+            };
+        // Coalesce a state change into the next scheduled frame when that
+        // frame is imminent (always the case at 60 fps); otherwise draw now.
+        let fold_into_next = dirty
+            && !due
+            && !clear
+            && !app.paused
+            && next_due.is_some_and(|d| {
+                d.saturating_duration_since(now) <= interval.min(DIRTY_FOLD_WINDOW)
+            });
+
+        if !due && (!dirty || fold_into_next) {
+            // Wait for input or the next frame deadline. While paused (and
+            // clean) poll at 50 ms so idle CPU stays near zero.
+            let timeout = if app.paused {
+                Duration::from_millis(50)
+            } else {
+                match next_due {
+                    Some(d) => d.saturating_duration_since(Instant::now()),
+                    None => Duration::ZERO,
                 }
+            };
+            if poll_event(timeout)? {
+                let mut quit = false;
+                let mut next_event = Some(read_event()?);
+                while let Some(ev) = next_event {
+                    if apply_event(&mut app, ev, &mut dirty, &mut clear) {
+                        quit = true;
+                        break;
+                    }
+                    next_event = if poll_event(Duration::ZERO)? {
+                        Some(read_event()?)
+                    } else {
+                        None
+                    };
+                }
+                if quit {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
+        // Draw a frame. Drain anything already queued on stdin first so this
+        // frame reflects the latest keys (including slider adjustments).
+        let mut quit = false;
+        while poll_event(Duration::ZERO)? {
+            let ev = read_event()?;
+            if apply_event(&mut app, ev, &mut dirty, &mut clear) {
+                quit = true;
+                break;
             }
         }
         if quit {
             return Ok(());
         }
 
-        let now = Instant::now();
-        let dt = now.duration_since(last_tick).as_secs_f32();
-        last_tick = now;
-        app.advance(dt);
-
-        let due = !app.paused && last_draw.is_none_or(|t| now.duration_since(t) >= interval);
-        if dirty || due {
-            let bytes = app.redraw();
-            let mut out = io::stdout().lock();
-            if clear {
-                out.write_all(b"\x1b[2J")?;
-                clear = false;
-            }
-            if !bytes.is_empty() {
-                out.write_all(&bytes)?;
-            }
-            out.flush()?;
-            drop(out);
-            last_draw = Some(Instant::now());
-            dirty = false;
+        let changed = app.redraw_into(&mut cells, &mut out);
+        if clear {
+            stdout.write_all(b"\x1b[2J")?;
+            clear = false;
+        }
+        if changed && !out.is_empty() {
+            stdout.write_all(&out)?;
+        }
+        stdout.flush()?;
+        dirty = false;
+        if app.paused {
+            next_due = None;
+        } else {
+            let after = Instant::now();
+            next_due = Some(next_deadline(next_due, interval, after));
         }
     }
 }
@@ -1253,6 +1360,299 @@ mod tests {
         let round = Config::from_toml(&cfg.to_toml()).unwrap();
         assert_eq!(round, cfg);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_deadline_keeps_fixed_cadence_and_skips_missed_frames() {
+        let interval = frame_interval(60);
+        assert!(interval > Duration::ZERO);
+        let t0 = Instant::now();
+
+        // First frame schedules one interval after it finished.
+        let d1 = next_deadline(None, interval, t0);
+        assert_eq!(d1, t0 + interval);
+
+        // A frame that finishes inside budget stays on the original deadline grid.
+        let d2 = next_deadline(Some(d1), interval, d1 + Duration::from_millis(3));
+        assert_eq!(d2, d1 + interval);
+
+        // An early key-driven redraw does not shift the next deadline.
+        assert_eq!(
+            next_deadline(Some(d2), interval, d2 - Duration::from_millis(2)),
+            d2
+        );
+
+        // Overrunning the deadline skips missed slots instead of bursting.
+        let late = d1 + Duration::from_millis(40);
+        let d3 = next_deadline(Some(d1), interval, late);
+        assert!(d3 > late);
+        assert!(d3 <= late + interval);
+        assert_eq!((d3 - d1).as_nanos() % interval.as_nanos(), 0);
+        assert_eq!(d3 - d1, interval * 3, "40 ms is 2.4 intervals -> slot 3");
+
+        // A huge stall skips cleanly without panicking.
+        let far = d1 + Duration::from_secs(3600);
+        let d4 = next_deadline(Some(d1), interval, far);
+        assert!(d4 > far);
+        assert!(d4 <= far + interval);
+
+        // Zero interval is degenerate but safe.
+        assert_eq!(next_deadline(Some(d1), Duration::ZERO, t0), t0);
+    }
+
+    #[test]
+    fn fixed_rate_schedule_holds_60_fps_grid_within_budget() {
+        let interval = frame_interval(60);
+        let work = Duration::from_millis(3); // render + terminal work inside budget
+        let start = Instant::now();
+        let mut due = next_deadline(None, interval, start + work);
+        for _ in 0..600 {
+            let after = due + work;
+            let next = next_deadline(Some(due), interval, after);
+            assert_eq!(
+                next.duration_since(due),
+                interval,
+                "in-budget frames must stay exactly on the 60 Hz grid"
+            );
+            due = next;
+        }
+        // A single 20 ms overrun skips exactly one slot, then resumes 60 Hz.
+        let after_overrun = due + Duration::from_millis(20);
+        let skipped = next_deadline(Some(due), interval, after_overrun);
+        assert_eq!(skipped.duration_since(due), interval * 2);
+        let resumed = next_deadline(Some(skipped), interval, skipped + work);
+        assert_eq!(resumed.duration_since(skipped), interval);
+    }
+
+    #[test]
+    fn compose_into_matches_compose_and_reuses_buffer() {
+        let mut app = app_with(40, 12);
+        let frame = crate::render(1.5, app.seed, &app.scene);
+        let expected = app.compose(&frame);
+        let mut cells = Vec::new();
+        app.compose_into(&mut cells, &frame);
+        assert_eq!(cells, expected);
+        let cap = cells.capacity();
+        for _ in 0..3 {
+            app.compose_into(&mut cells, &frame);
+            assert_eq!(cells, expected);
+            assert_eq!(cells.capacity(), cap);
+        }
+        // A smaller frame still yields exactly cols * rows cells in the same buffer.
+        let small = crate::Frame::new(3, 2);
+        app.compose_into(&mut cells, &small);
+        assert_eq!(cells.len(), 40 * 12);
+        assert_eq!(cells.capacity(), cap);
+        // Zero-sized viewport clears the buffer.
+        app.handle_resize(0, 0);
+        app.compose_into(&mut cells, &small);
+        assert!(cells.is_empty());
+    }
+
+    #[test]
+    fn redraw_into_matches_redraw_and_reuses_buffers() {
+        let mut a = app_with(48, 14);
+        let mut b = app_with(48, 14);
+        let mut cells: Vec<Cell> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+
+        let mut saw_nonempty = 0;
+        for step in 0..12 {
+            let k = match step {
+                2 => Some(key(KeyCode::Char('s'))),
+                3 => Some(key(KeyCode::Right)),
+                4 => Some(key(KeyCode::Down)),
+                5 => Some(key(KeyCode::Right)),
+                6 => Some(key(KeyCode::Char('?'))),
+                7 => Some(key(KeyCode::Esc)),
+                8 => Some(key(KeyCode::Char(' '))),
+                _ => None,
+            };
+            if let Some(k) = k {
+                a.handle_key(k);
+                b.handle_key(k);
+            }
+            a.advance(0.05);
+            b.advance(0.05);
+            let changed = a.redraw_into(&mut cells, &mut out);
+            let reference = b.redraw();
+            assert_eq!(changed, !reference.is_empty(), "step {step}");
+            assert_eq!(out, reference, "step {step}");
+            if changed {
+                saw_nonempty += 1;
+            }
+            if step == 9 {
+                // Paused and unchanged: both emit nothing and clear the buffer.
+                out.extend_from_slice(b"stale");
+                assert!(!a.redraw_into(&mut cells, &mut out));
+                assert!(out.is_empty());
+                assert!(b.redraw().is_empty());
+            }
+        }
+        assert!(saw_nonempty >= 8);
+
+        // Unpause and confirm buffer capacity is reused across animated frames.
+        a.handle_key(key(KeyCode::Char(' ')));
+        b.handle_key(key(KeyCode::Char(' ')));
+        let _ = a.redraw_into(&mut cells, &mut out);
+        let _ = b.redraw();
+        let cells_cap = cells.capacity();
+        let out_cap = out.capacity();
+        assert!(cells_cap >= 48 * 14);
+        assert!(out_cap >= 48 * 14 * 12);
+        for _ in 0..5 {
+            a.advance(0.05);
+            b.advance(0.05);
+            let changed = a.redraw_into(&mut cells, &mut out);
+            assert!(changed);
+            assert_eq!(out, b.redraw());
+            assert_eq!(cells.capacity(), cells_cap, "cell buffer reallocated");
+            assert_eq!(out.capacity(), out_cap, "ANSI buffer reallocated");
+        }
+    }
+
+    /// Slider adjustments must be reflected in the very next encoded frame.
+    #[test]
+    fn slider_change_is_visible_in_the_same_redraw_into_frame() {
+        let mut app = app_with(80, 24);
+        let mut cells = Vec::new();
+        let mut out = Vec::new();
+        let _ = app.redraw_into(&mut cells, &mut out);
+        app.handle_key(key(KeyCode::Char('s')));
+        app.handle_key(key(KeyCode::Down)); // moon size
+        let _ = app.redraw_into(&mut cells, &mut out);
+        app.handle_key(key(KeyCode::Right));
+        assert!(app.redraw_into(&mut cells, &mut out));
+        // The encoded diff must already carry the change ('1.00' -> '1.05').
+        assert!(!out.is_empty());
+        assert!(
+            out.contains(&b'5'),
+            "changed value digit emitted in same frame"
+        );
+        // The freshly composed frame shows the new value and custom label...
+        let fresh = app.render_cells();
+        let text = cells_text(&fresh);
+        assert!(
+            text.contains("1.05"),
+            "new slider value renders immediately"
+        );
+        assert!(text.contains("< Custom >"));
+        // ...and matches what the encoder now remembers as displayed.
+        let mut probe = fresh;
+        let mut probe_out = Vec::new();
+        assert!(
+            !app.encoder.encode_swap(&mut probe, &mut probe_out),
+            "encoder previous grid must equal the freshly composed frame"
+        );
+    }
+
+    fn timing_stats(mut samples: Vec<f64>) -> (f64, f64, f64) {
+        samples.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mean = samples.iter().sum::<f64>() / samples.len() as f64;
+        let p95 = samples[((samples.len() as f64 - 1.0) * 0.95).round() as usize];
+        let max = *samples.last().unwrap();
+        (mean, p95, max)
+    }
+
+    fn bench_terminal_side(cols: u16, rows: u16, settings: bool, frames: usize) {
+        let cfg = Config {
+            scene: Preset::Tempest.params(),
+            ..Config::default()
+        };
+        let mut app = App::new(&cfg, PathBuf::from("/tmp/unused.toml"), cols, rows);
+        app.overlay = if settings {
+            Overlay::Settings
+        } else {
+            Overlay::None
+        };
+        app.hud = true;
+        let mut cells: Vec<Cell> = Vec::new();
+        let mut out: Vec<u8> = Vec::new();
+        let mut scratch: Vec<Cell> = Vec::new();
+
+        // Warm up: fills the reusable buffers and settles their capacity.
+        for i in 0..8 {
+            app.local_t = 8.0 + i as f32 / 60.0;
+            if settings {
+                app.selected = if i % 2 == 0 { 8 } else { 9 };
+                app.scene.wind_bias = 0.30 + 0.05 * (i % 3) as f32;
+                app.scene.glow = 0.8 + 0.1 * (i % 4) as f32;
+            }
+            let _ = app.redraw_into(&mut cells, &mut out);
+        }
+
+        let mut render_ms = Vec::with_capacity(frames);
+        let mut compose_ms = Vec::with_capacity(frames);
+        let mut convert_ms = Vec::with_capacity(frames);
+        let mut overlay_ms = Vec::with_capacity(frames);
+        let mut encode_ms = Vec::with_capacity(frames);
+        let mut terminal_ms = Vec::with_capacity(frames);
+        let mut bytes_total = 0usize;
+
+        for i in 0..frames {
+            app.local_t = 8.0 + i as f32 / 60.0;
+            if settings {
+                // Selection and slider values change every few frames while
+                // the scene underneath keeps animating.
+                app.selected = if (i / 12) % 2 == 0 { 8 } else { 9 };
+                if app.selected == 8 {
+                    app.scene.wind_bias = 0.20 + 0.05 * (i % 13) as f32;
+                } else {
+                    app.scene.glow = 0.4 + 0.05 * (i % 15) as f32;
+                }
+            }
+            let t0 = Instant::now();
+            let frame = crate::render(app.local_t, app.seed, &app.scene);
+            render_ms.push(t0.elapsed().as_secs_f64() * 1e3);
+
+            // Live pipeline: frame -> cells (convert + overlay/HUD) -> ANSI.
+            let t1 = Instant::now();
+            app.compose_into(&mut cells, &frame);
+            let t_compose = t1.elapsed().as_secs_f64() * 1e3;
+            let t2 = Instant::now();
+            let changed = app.encoder.encode_swap(&mut cells, &mut out);
+            let t_encode = t2.elapsed().as_secs_f64() * 1e3;
+            assert!(changed);
+            bytes_total += out.len();
+            compose_ms.push(t_compose);
+            encode_ms.push(t_encode);
+            terminal_ms.push(t_compose + t_encode);
+
+            // Breakdown measured separately on a reused scratch grid:
+            // conversion and overlay/HUD drawing alone.
+            let t3 = Instant::now();
+            crate::term::frame_to_cells_into(&frame, &mut scratch);
+            convert_ms.push(t3.elapsed().as_secs_f64() * 1e3);
+            let t4 = Instant::now();
+            app.draw_overlay(&mut scratch);
+            overlay_ms.push(t4.elapsed().as_secs_f64() * 1e3);
+        }
+
+        let (r_mean, r_p95, _) = timing_stats(render_ms);
+        let (c_mean, c_p95, _) = timing_stats(convert_ms);
+        let (o_mean, o_p95, _) = timing_stats(overlay_ms);
+        let (k_mean, k_p95, _) = timing_stats(encode_ms);
+        let (p_mean, p_p95, p_max) = timing_stats(terminal_ms);
+        let label = if settings {
+            "settings overlay"
+        } else {
+            "scene + HUD"
+        };
+        println!(
+            "{label:<17} {cols}x{rows} | render {r_mean:.2}/{r_p95:.2} ms | convert {c_mean:.3}/{c_p95:.3} | overlay {o_mean:.3}/{o_p95:.3} | compose {:.3}/{:.3} | encode {k_mean:.3}/{k_p95:.3} | terminal {p_mean:.3}/{p_p95:.3}/{p_max:.3} ms (mean/p95/max) | {:.0} B/frame",
+            c_mean + o_mean,
+            c_p95 + o_p95,
+            bytes_total as f64 / frames as f64
+        );
+    }
+
+    #[test]
+    #[ignore = "timing check; run with: cargo test --release --lib perf_terminal_pipeline -- --ignored --nocapture"]
+    fn perf_terminal_pipeline() {
+        for (cols, rows) in [(160u16, 80u16), (220, 185), (240, 120)] {
+            bench_terminal_side(cols, rows, false, 120);
+            bench_terminal_side(cols, rows, true, 120);
+        }
     }
 
     /// Small test helper so preset comparisons ignore frame dimensions.

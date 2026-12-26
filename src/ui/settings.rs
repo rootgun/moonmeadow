@@ -12,8 +12,8 @@ use crate::params::{
 use crate::term::Cell;
 
 use super::layout::{
-    ACCENT, DIM, LABEL, PANEL_BG, RED, Rect, RowPainter, SEL_BG, SLIDER_FILL, TRACK, VALUE,
-    centered_rect, draw_panel_frame, format_value, put, scroll_window, slider_filled,
+    ACCENT, DIM, FmtBuf, LABEL, PANEL_BG, RED, Rect, RowPainter, SEL_BG, SLIDER_FILL, TRACK, VALUE,
+    centered_rect, draw_panel_frame, format_value_into, put, scroll_window, slider_filled,
 };
 
 /// Metadata for one visual slider row.
@@ -450,12 +450,13 @@ fn draw_row(
     }
     if c.has_value {
         p.set_x(c.value_x);
-        let text = format_value(value, spec.signed);
-        let len = text.chars().count() as u16;
+        let mut value_buf = FmtBuf::<16>::new();
+        let text = format_value_into(value, spec.signed, &mut value_buf);
+        let len = text.len() as u16;
         if len < c.value_w {
             p.fill(c.value_w - len, ' ', VALUE, bg);
         }
-        p.write(&text, VALUE, bg);
+        p.write(text, VALUE, bg);
     }
 }
 

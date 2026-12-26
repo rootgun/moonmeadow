@@ -5,5 +5,5 @@
 pub mod encoder;
 pub mod session;
 
-pub use encoder::{Cell, DiffEncoder, frame_to_cells};
+pub use encoder::{Cell, DiffEncoder, frame_to_cells, frame_to_cells_into};
 pub use session::TerminalGuard;
