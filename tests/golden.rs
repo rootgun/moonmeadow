@@ -87,6 +87,17 @@ const CASES: &[GoldenCase] = &[
         height: 68,
         content: ContentKind::Full,
     },
+    GoldenCase {
+        // Square pixel aspect: guards the H-anchored, aspect-invariant moon
+        // pairing (92 columns x 46 terminal rows = 92x92 pixels).
+        name: "square_full",
+        args: &[
+            "--frame", "8.0", "--width", "92", "--height", "46", "--seed", "1337",
+        ],
+        width: 92,
+        height: 92,
+        content: ContentKind::Full,
+    },
 ];
 
 fn case_by_name(name: &str) -> &'static GoldenCase {
@@ -591,4 +602,9 @@ fn golden_tempest_full() {
 #[test]
 fn golden_bloom_full() {
     run_case(case_by_name("bloom_full"));
+}
+
+#[test]
+fn golden_square_full() {
+    run_case(case_by_name("square_full"));
 }

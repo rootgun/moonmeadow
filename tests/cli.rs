@@ -626,6 +626,36 @@ fn output_runtime_error_exits_one_with_stderr() {
 }
 
 #[test]
+fn live_mode_without_terminal_exits_one_with_helpful_stderr() {
+    let sb = Sandbox::new("cli_live_no_tty");
+    let cfg = sb.config();
+    // Sandbox::run pipes stdout/stderr and uses a null stdin, so the binary is
+    // not attached to a terminal. It must bail out before entering raw mode.
+    let o = sb.run(&cmd_args(&[], &[("--config", &cfg)]));
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(
+        o.status.code(),
+        Some(1),
+        "live mode without a TTY is a runtime error (exit 1), got {:?}; stdout={stdout:?}, stderr={stderr:?}",
+        o.status
+    );
+    assert!(
+        o.stdout.is_empty(),
+        "failed live startup must not emit terminal output, got {stdout:?}"
+    );
+    assert!(
+        stderr.to_lowercase().contains("terminal"),
+        "stderr should explain that live mode needs a terminal: {stderr:?}"
+    );
+    assert!(
+        !cfg.exists(),
+        "failed live startup must not create a config file"
+    );
+    assert_fake_user_dirs_untouched(&sb, "live mode without tty");
+}
+
+#[test]
 fn help_and_version_exit_zero_without_touching_config() {
     let sb = Sandbox::new("cli_help");
     let cfg = sb.config();
@@ -706,7 +736,19 @@ fn usage_errors_exit_two_with_clear_stderr_and_no_side_effects() {
         Some(out_no_frame.clone()),
     ));
 
-    // --scale without --frame
+    // --width / --height / --scale without --frame
+    cases.push((
+        "width-without-frame",
+        cmd_args(&["--width", "80"], &[("--config", &cfg)]),
+        "frame",
+        None,
+    ));
+    cases.push((
+        "height-without-frame",
+        cmd_args(&["--height", "24"], &[("--config", &cfg)]),
+        "frame",
+        None,
+    ));
     cases.push((
         "scale-without-frame",
         cmd_args(&["--scale", "2"], &[("--config", &cfg)]),
