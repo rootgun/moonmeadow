@@ -3,7 +3,7 @@
 mod common;
 
 use common::{AnsiEvent, AnsiScreen};
-use moonmeadow::term::{Cell, DiffEncoder, frame_to_cells};
+use moonmeadow::term::{Cell, DiffEncoder, frame_to_cells, frame_to_cells_into};
 use moonmeadow::{Frame, Rgb};
 
 const TOP: char = '▀';
@@ -407,6 +407,99 @@ fn render_from_fresh_encoder_matches_encode_of_frame_to_cells() {
     assert_eq!(screen_encode.cells(), screen_render.cells());
     assert_sgr_discipline(screen_render.events(), 6, "render first frame");
     assert!(by_render.render(&frame).is_empty());
+}
+
+#[test]
+fn reusable_buffer_encoder_apis_match_legacy_bytes() {
+    let frame = pattern_frame(7, 6); // 7 cols x 3 cell rows
+    let legacy_cells = frame_to_cells(&frame);
+
+    // frame_to_cells_into fills and reuses its output allocation.
+    let mut cells = Vec::new();
+    frame_to_cells_into(&frame, &mut cells);
+    assert_eq!(cells, legacy_cells);
+    let cells_cap = cells.capacity();
+    assert!(cells_cap >= legacy_cells.len());
+    frame_to_cells_into(&frame, &mut cells);
+    assert_eq!(cells, legacy_cells);
+    assert_eq!(
+        cells.capacity(),
+        cells_cap,
+        "frame_to_cells_into must reuse its allocation"
+    );
+
+    let mut ref_enc = DiffEncoder::new(7, 3);
+    let mut into_enc = DiffEncoder::new(7, 3);
+    let mut swap_enc = DiffEncoder::new(7, 3);
+    let mut out: Vec<u8> = Vec::new();
+    let mut screen = AnsiScreen::new(7, 3);
+
+    // Full redraw via encode_into matches legacy encode byte-for-byte.
+    let full_ref = ref_enc.encode(&legacy_cells);
+    assert!(into_enc.encode_into(&legacy_cells, &mut out));
+    assert_eq!(out, full_ref, "encode_into full redraw differs from encode");
+    feed_ok(&mut screen, &out, "encode_into full redraw");
+    assert_eq!(screen.cells(), legacy_cells.as_slice());
+    let out_cap = out.capacity();
+
+    // Incremental change matches too, emulates cleanly, and reuses capacity.
+    let mut changed_cells = legacy_cells.clone();
+    changed_cells[10] = Cell::new('▀', rgb(1, 2, 3), rgb(4, 5, 6));
+    let diff_ref = ref_enc.encode(&changed_cells);
+    assert!(!diff_ref.is_empty());
+    assert!(into_enc.encode_into(&changed_cells, &mut out));
+    assert_eq!(out, diff_ref, "encode_into diff differs from encode");
+    assert_eq!(
+        out.capacity(),
+        out_cap,
+        "encode_into must reuse byte capacity"
+    );
+    feed_ok(&mut screen, &out, "encode_into diff");
+    assert_eq!(screen.cells(), changed_cells.as_slice());
+
+    // Unchanged: returns false, clears any stale bytes, keeps capacity.
+    out.extend_from_slice(b"stale");
+    assert!(!into_enc.encode_into(&changed_cells, &mut out));
+    assert!(out.is_empty());
+    assert_eq!(out.capacity(), out_cap);
+
+    // encode_swap: same bytes and the documented previous-grid swap.
+    let mut swap_ref = DiffEncoder::new(7, 3);
+    let mut swap_cells = legacy_cells.clone();
+    let mut swap_out: Vec<u8> = Vec::new();
+    let swap_first = swap_ref.encode(&legacy_cells);
+    assert!(swap_enc.encode_swap(&mut swap_cells, &mut swap_out));
+    assert_eq!(swap_out, swap_first);
+    assert!(
+        swap_cells.is_empty(),
+        "first swap leaves the previous empty grid in cells"
+    );
+    let mut swap_screen = AnsiScreen::new(7, 3);
+    feed_ok(&mut swap_screen, &swap_out, "encode_swap full redraw");
+    assert_eq!(swap_screen.cells(), legacy_cells.as_slice());
+
+    let swap_second = swap_ref.encode(&changed_cells);
+    swap_cells = changed_cells.clone(); // compose overwrites the scratch grid each frame
+    assert!(swap_enc.encode_swap(&mut swap_cells, &mut swap_out));
+    assert_eq!(swap_out, swap_second);
+    assert_eq!(
+        swap_cells, legacy_cells,
+        "after a diff swap, cells holds the previous grid"
+    );
+    feed_ok(&mut swap_screen, &swap_out, "encode_swap diff");
+    assert_eq!(swap_screen.cells(), changed_cells.as_slice());
+
+    // Unchanged swap emits nothing, clears out, and swaps identical grids.
+    swap_cells = changed_cells.clone();
+    swap_out.extend_from_slice(b"stale");
+    assert!(!swap_enc.encode_swap(&mut swap_cells, &mut swap_out));
+    assert!(swap_out.is_empty());
+    assert_eq!(swap_cells, changed_cells);
+
+    // Zero-sized frames clear reusable cell buffers without losing capacity.
+    frame_to_cells_into(&Frame::new(0, 11), &mut cells);
+    assert!(cells.is_empty());
+    assert!(cells.capacity() >= cells_cap);
 }
 
 // ---------------------------------------------------------------------------

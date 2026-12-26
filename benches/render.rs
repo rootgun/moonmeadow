@@ -12,15 +12,23 @@ use moonmeadow::{SceneParams, render};
 const SEED: u64 = 1337;
 const TIMES: [f32; 3] = [1.0, 3.0, 8.0];
 /// (pixels wide, pixels high); live terminal frames use width = columns and
-/// height = 2 * rows.
-const SIZES: [(u32, u32); 4] = [(120, 72), (160, 80), (240, 120), (320, 160)];
+/// height = 2 * rows. 160x90 and 220x185 are the review/preview sizes (the
+/// latter maps to 93 cell rows with one padded bottom pixel).
+const SIZES: [(u32, u32); 6] = [
+    (120, 72),
+    (160, 80),
+    (160, 90),
+    (220, 185),
+    (240, 120),
+    (320, 160),
+];
 
 const WARMUP_ITERS: usize = 3;
 const MIN_ITERS: usize = 5;
 const MAX_ITERS: usize = 25;
 const TARGET_MEASURE_MS: f64 = 250.0;
 
-const LIVE_SIZES: [(u32, u32); 2] = [(160, 80), (240, 120)];
+const LIVE_SIZES: [(u32, u32); 3] = [(160, 80), (220, 185), (240, 120)];
 const LIVE_FRAMES: usize = 60;
 
 #[derive(Clone, Copy, Debug)]
