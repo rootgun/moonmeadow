@@ -21,6 +21,9 @@ pub const VALUE: Rgb = Rgb::new(0xe8, 0xff, 0xd9);
 pub const SEL_BG: Rgb = Rgb::new(0x14, 0x32, 0x22);
 /// Panel border (#2a4c3c).
 pub const BORDER: Rgb = Rgb::new(0x2a, 0x4c, 0x3c);
+/// Filled slider cells on unselected rows: a calm muted mid-green (#559450).
+/// The bright [`ACCENT`] lime is reserved for the selected row's fill.
+pub const SLIDER_FILL: Rgb = Rgb::new(0x55, 0x94, 0x50);
 /// Empty slider blocks (#2b4a3a).
 pub const TRACK: Rgb = Rgb::new(0x2b, 0x4a, 0x3a);
 /// Footer hints / separators (#5c7a68).

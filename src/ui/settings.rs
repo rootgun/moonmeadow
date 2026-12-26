@@ -12,8 +12,8 @@ use crate::params::{
 use crate::term::Cell;
 
 use super::layout::{
-    ACCENT, DIM, LABEL, PANEL_BG, RED, Rect, RowPainter, SEL_BG, TRACK, VALUE, centered_rect,
-    draw_panel_frame, format_value, put, scroll_window, slider_filled,
+    ACCENT, DIM, LABEL, PANEL_BG, RED, Rect, RowPainter, SEL_BG, SLIDER_FILL, TRACK, VALUE,
+    centered_rect, draw_panel_frame, format_value, put, scroll_window, slider_filled,
 };
 
 /// Metadata for one visual slider row.
@@ -135,6 +135,10 @@ pub const HUD_ROW: usize = SETTINGS_ROWS - 1;
 /// Preferred panel size in cells.
 pub const WANT_W: u16 = 64;
 pub const WANT_H: u16 = 17;
+/// Maximum width of a slider track in cells. The track stays adaptive on
+/// narrow panels and caps at this width on wide ones; labels stay left-aligned
+/// and values stay right-aligned against the content edge.
+pub const MAX_SLIDER_W: u16 = 18;
 
 /// Footer key hints shown when the panel is tall enough.
 pub const HINTS: &str = "Up/Down select · Left/Right adjust · w save · Esc close";
@@ -255,16 +259,19 @@ pub fn settings_layout(cols: u16, rows: u16) -> SettingsLayout {
 
 /// Column layout for row content of width `content_w` starting at `content_x`.
 ///
-/// Wide rows show `label  slider  value`; medium rows show `label  value`;
-/// tiny rows show a clipped label only.
+/// Wide rows show `label  slider  value` with the track capped at
+/// [`MAX_SLIDER_W`] cells (leaving breathing room before the right-aligned
+/// value); medium rows show `label  value`; tiny rows show a clipped label
+/// only.
 pub fn row_columns(content_x: u16, content_w: u16) -> RowColumns {
     const LABEL_W: u16 = 12;
     const VALUE_W: u16 = 5;
     if content_w >= 22 {
         let gap = 2;
         let slider_x = content_x + LABEL_W + gap;
-        let slider_w = content_w - LABEL_W - gap - gap - VALUE_W;
-        let value_x = slider_x + slider_w + gap;
+        let available = content_w - LABEL_W - gap - gap - VALUE_W;
+        let slider_w = available.min(MAX_SLIDER_W);
+        let value_x = content_x + content_w - VALUE_W;
         RowColumns {
             label_w: LABEL_W,
             slider_x,
@@ -426,12 +433,19 @@ fn draw_row(
     if c.has_slider {
         p.set_x(c.slider_x);
         let filled = slider_filled(value, spec.range, c.slider_w);
+        // Unselected bars use a calm muted green; only the selected row's
+        // fill uses the bright accent lime and gets a soft `▓` knob capping
+        // the leading edge of the bar.
+        let fill_fg = if selected { ACCENT } else { SLIDER_FILL };
         for i in 0..c.slider_w {
-            if i < filled {
-                p.put(Cell::glyph('█', ACCENT, bg));
+            let cell = if i < filled {
+                Cell::glyph('█', fill_fg, bg)
+            } else if selected && i == filled {
+                Cell::glyph('▓', ACCENT, bg)
             } else {
-                p.put(Cell::glyph('░', TRACK, bg));
-            }
+                Cell::glyph('░', TRACK, bg)
+            };
+            p.put(cell);
         }
     }
     if c.has_value {
@@ -625,10 +639,139 @@ mod tests {
         let text = all_text(&cells);
         assert!(text.contains("2.00"));
         assert!(text.contains("-1.00"));
-        // Row for moon_size is rect.y + 1 + 1 = 5. Slider starts at x=8+3+12+2=25.
+
+        // Row for moon_size is rect.y + 1 + 1 = 5. Slider starts at
+        // x = 8+3+12+2 = 25 and is capped at MAX_SLIDER_W = 18 cells (25..=42).
         let row = row_text(&cells, 80, 5);
-        assert_eq!(row.chars().nth(25), Some('█'));
-        assert_eq!(row.chars().nth(25 + 37), Some('█'));
+        let slider_x = 25usize;
+        let track_end = slider_x + MAX_SLIDER_W as usize;
+        for x in slider_x..track_end {
+            assert_eq!(row.chars().nth(x), Some('█'), "x={x}");
+            let cell = cells[5 * 80 + x];
+            assert_eq!(
+                cell.fg, SLIDER_FILL,
+                "unselected fill uses muted green x={x}"
+            );
+            assert_eq!(cell.bg, PANEL_BG);
+        }
+        // The track never grows past the cap: everything between it and the
+        // right-aligned value column is calm panel background.
+        let value_x = 8 + 3 + 59 - 5; // 65
+        for x in track_end..value_x {
+            let cell = cells[5 * 80 + x];
+            assert_eq!(cell.ch, ' ', "breathing room at x={x}");
+            assert_eq!(cell.bg, PANEL_BG);
+        }
+        // Value stays right-aligned against the content edge.
+        let value: String = (value_x..value_x + 5)
+            .map(|x| cells[5 * 80 + x].ch)
+            .collect();
+        assert_eq!(value, " 2.00");
+
+        // wind_bias = -1.0 -> empty track; row y = 4 + 8 = 12.
+        let bias_row = row_text(&cells, 80, 12);
+        for x in slider_x..track_end {
+            assert_eq!(bias_row.chars().nth(x), Some('░'), "x={x}");
+            let cell = cells[12 * 80 + x];
+            assert_eq!(cell.fg, TRACK);
+            assert_eq!(cell.bg, PANEL_BG);
+        }
+        let bias_value: String = (value_x..value_x + 5)
+            .map(|x| cells[12 * 80 + x].ch)
+            .collect();
+        assert_eq!(bias_value, "-1.00");
+        // No lime from unselected slider fills anywhere in the panel.
+        assert!(
+            cells
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    let y = i / 80;
+                    y == 5 || y == 12
+                })
+                .all(|(_, c)| c.fg != ACCENT)
+        );
+    }
+
+    #[test]
+    fn selected_slider_uses_accent_fill_and_knob() {
+        // selected = 1 -> moon_size row (y = 5); default 1.0 in 0.4..=2.0 is
+        // 0.375 * 18 = 6.75 -> 7 filled cells, then the knob cell.
+        let scene = SceneParams::default();
+        let mut cells = grid(80, 24);
+        let mut v = view(&scene, "Reference");
+        v.selected = 1;
+        draw(&mut cells, 80, 24, &v);
+
+        let base = 5 * 80;
+        let slider_x = 25usize;
+        let filled = slider_filled(scene.moon_size, SLIDERS[0].range, MAX_SLIDER_W) as usize;
+        assert_eq!(filled, 7);
+        for i in 0..MAX_SLIDER_W as usize {
+            let cell = cells[base + slider_x + i];
+            assert_eq!(cell.bg, SEL_BG, "i={i}");
+            if i < filled {
+                assert_eq!(cell.ch, '█', "i={i}");
+                assert_eq!(cell.fg, ACCENT, "selected fill must be accent at i={i}");
+            } else if i == filled {
+                assert_eq!(cell.ch, '▓', "knob marks the leading edge of the bar");
+                assert_eq!(cell.fg, ACCENT);
+            } else {
+                assert_eq!(cell.ch, '░', "i={i}");
+                assert_eq!(cell.fg, TRACK);
+            }
+        }
+        // Selected row label, marker and highlight background stay intact.
+        let label = cells[base + 11];
+        assert_eq!(label.ch, 'm');
+        assert_eq!(label.fg, VALUE);
+        assert_eq!(label.bg, SEL_BG);
+        let marker = cells[base + 9];
+        assert_eq!(marker.ch, '>');
+        assert_eq!(marker.fg, ACCENT);
+        assert_eq!(marker.bg, SEL_BG);
+
+        // Other slider rows in the same frame stay muted.
+        let other = 6 * 80 + slider_x; // moon_glow row (y = 4 + 2)
+        assert_eq!(cells[other].ch, '█');
+        assert_eq!(cells[other].fg, SLIDER_FILL);
+        assert_eq!(cells[other].bg, PANEL_BG);
+        assert_ne!(cells[other].fg, ACCENT);
+    }
+
+    #[test]
+    fn selected_slider_knob_handles_zero_and_full() {
+        let scene = SceneParams {
+            moon_size: 2.0,
+            wind_bias: -1.0,
+            ..SceneParams::default()
+        };
+        let mut cells = grid(80, 24);
+        let mut v = view(&scene, "Custom");
+
+        // Zero value on the selected row: the knob marks the bar start.
+        v.selected = 8; // wind_bias row, y = 4 + 8 = 12
+        draw(&mut cells, 80, 24, &v);
+        let base = 12 * 80 + 25;
+        assert_eq!(cells[base].ch, '▓');
+        assert_eq!(cells[base].fg, ACCENT);
+        assert_eq!(cells[base].bg, SEL_BG);
+        for i in 1..MAX_SLIDER_W as usize {
+            assert_eq!(cells[base + i].ch, '░', "i={i}");
+            assert_eq!(cells[base + i].fg, TRACK);
+            assert_eq!(cells[base + i].bg, SEL_BG);
+        }
+
+        // Full value on the selected row: solid accent bar, no knob needed.
+        let mut cells = grid(80, 24);
+        v.selected = 1; // moon_size row, y = 5
+        draw(&mut cells, 80, 24, &v);
+        let base = 5 * 80 + 25;
+        for i in 0..MAX_SLIDER_W as usize {
+            assert_eq!(cells[base + i].ch, '█', "i={i}");
+            assert_eq!(cells[base + i].fg, ACCENT);
+            assert_eq!(cells[base + i].bg, SEL_BG);
+        }
     }
 
     #[test]
@@ -705,14 +848,39 @@ mod tests {
 
     #[test]
     fn row_columns_adaptive_thresholds() {
+        // Wide panel: the track is capped at MAX_SLIDER_W and the value stays
+        // right-aligned at the content edge.
         let wide = row_columns(3, 59);
         assert!(wide.has_slider && wide.has_value);
         assert_eq!(wide.label_w, 12);
         assert_eq!(wide.slider_x, 17);
-        assert_eq!(wide.slider_w, 38);
+        assert_eq!(MAX_SLIDER_W, 18);
+        assert_eq!(wide.slider_w, MAX_SLIDER_W);
         assert_eq!(wide.value_x, 57);
         assert_eq!(wide.value_w, 5);
         assert_eq!(wide.value_x + wide.value_w, 3 + 59);
+        assert!(wide.slider_x + wide.slider_w < wide.value_x);
+        assert_eq!(wide.value_x - (wide.slider_x + wide.slider_w), 22);
+
+        // The track grows with the available width right up to the cap.
+        let smallest = row_columns(3, 22);
+        assert!(smallest.has_slider);
+        assert_eq!(smallest.slider_w, 1);
+        assert_eq!(smallest.value_x, 3 + 22 - 5);
+        assert_eq!(smallest.slider_x + smallest.slider_w + 2, smallest.value_x);
+
+        let mid = row_columns(3, 35);
+        assert_eq!(mid.slider_w, 35 - 21);
+        assert_eq!(mid.slider_x + mid.slider_w + 2, mid.value_x);
+
+        let at_cap = row_columns(3, 39);
+        assert_eq!(at_cap.slider_w, MAX_SLIDER_W);
+        assert_eq!(at_cap.slider_x + at_cap.slider_w + 2, at_cap.value_x);
+
+        let wider = row_columns(3, 60);
+        assert_eq!(wider.slider_w, MAX_SLIDER_W);
+        assert_eq!(wider.value_x, 3 + 60 - 5);
+        assert!(wider.slider_x + wider.slider_w < wider.value_x);
 
         let medium = row_columns(2, 18);
         assert!(!medium.has_slider && medium.has_value);
@@ -723,15 +891,20 @@ mod tests {
         assert!(!tiny.has_slider && !tiny.has_value);
         assert_eq!(tiny.label_w, 5);
 
-        // No overflow at boundary widths.
-        for w in 0..=80u16 {
+        // No overflow, overlap or over-wide track at any boundary width.
+        for w in 0..=120u16 {
             let c = row_columns(0, w);
             if c.has_slider {
                 assert_eq!(c.value_x + c.value_w, w);
                 assert!(c.slider_w >= 1);
+                assert!(c.slider_w <= MAX_SLIDER_W);
+                assert!(c.slider_x + c.slider_w <= c.value_x);
+                assert!(c.label_w + 2 + c.slider_w + 2 + c.value_w <= w);
+                assert_eq!(c.slider_x, c.label_w + 2);
             }
             if c.has_value {
                 assert!(c.value_x + c.value_w <= w);
+                assert!(c.label_w <= c.value_x);
             }
         }
     }
