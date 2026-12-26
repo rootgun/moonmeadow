@@ -1,0 +1,27 @@
+[package]
+name = "moonmeadow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Procedural live terminal animation: twin red crescents over a wind-blown, glowing night meadow"
+license = "MIT"
+repository = "https://github.com/rootgun/moonmeadow"
+default-run = "moonmeadow"
+
+[dependencies]
+clap = { version = "4.6", features = ["derive"] }
+crossterm = "0.29"
+png = "0.18"
+serde = { version = "1.0", features = ["derive"] }
+toml = "1.2"
+
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+
+[[bench]]
+name = "render"
+harness = false
