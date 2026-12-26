@@ -7,11 +7,11 @@ use crate::frame::{Frame, Rgb};
 /// Gain applied to the blurred bloom buffer before adding it to the frame.
 const BLOOM_GAIN: f32 = 1.0;
 /// Soft bright-pass threshold and knee for the bloom source.
-const BLOOM_THRESHOLD: f32 = 0.10;
-const BLOOM_KNEE: f32 = 0.35;
+const BLOOM_THRESHOLD: f32 = 0.13;
+const BLOOM_KNEE: f32 = 0.42;
 /// Relative weights of the tight and wide bloom blurs.
-const TIGHT_WEIGHT: f32 = 0.70;
-const WIDE_WEIGHT: f32 = 0.38;
+const TIGHT_WEIGHT: f32 = 0.60;
+const WIDE_WEIGHT: f32 = 0.16;
 
 /// Box-downsample the internal `(iw = w*s, ih = h*s)` linear HDR buffer into
 /// an output-resolution linear buffer.
@@ -91,8 +91,8 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
         }
     }
 
-    let sigma_tight = (0.0050 * h as f32).max(0.55);
-    let sigma_wide = (0.0140 * h as f32).max(1.2);
+    let sigma_tight = (0.0045 * h as f32).max(0.50);
+    let sigma_wide = (0.0100 * h as f32).max(1.0);
     let mut tmp = vec![0.0f32; n * 3];
     let mut tight = vec![0.0f32; n * 3];
     let mut wide = vec![0.0f32; n * 3];

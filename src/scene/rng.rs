@@ -45,20 +45,6 @@ pub(crate) fn mix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-/// Stateless hash of two integers to 32 bits.
-#[inline]
-pub(crate) fn hash2_u32(x: i32, y: i32) -> u32 {
-    let key = ((x as u32 as u64) << 32) | (y as u32 as u64);
-    let h = mix64(key ^ 0xA076_1D64_78BD_642F);
-    (h >> 32) as u32
-}
-
-/// Stateless uniform float in `[0, 1)` from two integers.
-#[inline]
-pub(crate) fn hash2_01(x: i32, y: i32) -> f32 {
-    (hash2_u32(x, y) >> 8) as f32 * (1.0 / 16_777_216.0)
-}
-
 /// Three uncorrelated uniform values in `[0, 1)` for dithering.
 #[inline]
 pub(crate) fn hash3_01(x: i32, y: i32, seed: u64) -> [f32; 3] {
@@ -109,16 +95,14 @@ mod tests {
     }
 
     #[test]
-    fn hashes_are_pure_and_bounded() {
+    fn dither_hashes_are_pure_and_bounded() {
         for y in -5..5 {
             for x in -5..5 {
-                let a = hash2_01(x, y);
-                assert!((0.0..1.0).contains(&a));
-                assert_eq!(a, hash2_01(x, y));
                 let d = hash3_01(x, y, 99);
                 assert!(d.iter().all(|v| (0.0..1.0).contains(v)));
                 assert_eq!(d, hash3_01(x, y, 99));
                 assert_ne!(d, hash3_01(x, y, 100));
+                assert_ne!(hash3_01(x, y, 99), hash3_01(x + 1, y, 99));
             }
         }
     }
