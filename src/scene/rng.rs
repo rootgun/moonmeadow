@@ -30,6 +30,14 @@ impl Rng {
         (self.next_u64() >> 40) as f32 * (1.0 / 16_777_216.0)
     }
 
+    /// Two independent uniform floats in `[0, 1)` from one 64-bit draw.
+    #[inline]
+    pub(crate) fn next_pair(&mut self) -> (f32, f32) {
+        let v = self.next_u64();
+        const K: f32 = 1.0 / 4_294_967_296.0;
+        ((v & 0xFFFF_FFFF) as f32 * K, ((v >> 32) as f32) * K)
+    }
+
     /// Uniform float in `[lo, hi)`.
     #[inline]
     pub(crate) fn range(&mut self, lo: f32, hi: f32) -> f32 {
@@ -50,13 +58,12 @@ pub(crate) fn mix64(mut z: u64) -> u64 {
 pub(crate) fn hash3_01(x: i32, y: i32, seed: u64) -> [f32; 3] {
     let key = (((x as u32 as u64) << 32) | (y as u32 as u64)) ^ seed ^ 0x9E37_79B9_7F4A_7C15;
     let a = mix64(key);
-    let b = mix64(a ^ 0xD1B5_4A32_D192_ED03);
-    let c = mix64(b ^ 0x94D0_49BB_1331_11EB);
+    let b = (a ^ (a >> 29)).wrapping_mul(0xD1B5_4A32_D192_ED03);
     const K: f32 = 1.0 / 16_777_216.0;
     [
-        (a >> 40) as f32 * K,
-        (b >> 40) as f32 * K,
-        (c >> 40) as f32 * K,
+        (a & 0xFF_FFFF) as f32 * K,
+        ((a >> 24) & 0xFF_FFFF) as f32 * K,
+        ((b >> 16) & 0xFF_FFFF) as f32 * K,
     ]
 }
 

@@ -47,12 +47,14 @@ pub fn render(t: f32, seed: u64, params: &SceneParams) -> Frame {
     let iw = w as usize * s;
     let ih = h as usize * s;
 
-    let mut lin = {
-        let mut hdr = vec![0.0f32; iw * ih * 3];
-        moon::draw_stars(&mut hdr, iw, ih, t, seed);
-        grass::draw_grass(&mut hdr, iw, ih, t, seed, &p);
-        post::resolve(&hdr, w as usize, h as usize, s)
-    };
+    let mut hdr = vec![0.0f32; iw * ih * 3];
+    grass::draw_blades(&mut hdr, iw, ih, t, seed, &p);
+    let mut lin = post::resolve(&hdr, w as usize, h as usize, s);
+    drop(hdr);
+
+    // Sky, fibrous canopy, turf and haze are evaluated at output resolution.
+    moon::draw_stars(&mut lin, w as usize, h as usize, t, seed);
+    grass::draw_canopy(&mut lin, w as usize, h as usize, t, seed, &p);
 
     post::add_bloom(&mut lin, w as usize, h as usize, p.bloom);
     moon::add_moons(&mut lin, w as usize, h as usize, t, &p);
@@ -693,6 +695,14 @@ mod tests {
             let f = render(t, 1337, &mid);
             let _ = write_png(&format!("{dir}/review_280x130_t{t:.1}.png"), &f);
         }
+        // Wind time-strip: six frames across 1.5 s showing travelling swaths.
+        for i in 0..6 {
+            let t = 8.0 + i as f32 * 0.25;
+            let f = render(t, 1337, &p);
+            let _ = write_png(&format!("{dir}/wind_160x90_{i}.png"), &f);
+            let f = render(t, 1337, &params_wh(220, 185));
+            let _ = write_png(&format!("{dir}/wind_220x185_{i}.png"), &f);
+        }
         // Presets and slower/faster wind at the default terminal viewport.
         for preset in Preset::ALL {
             let mut pp = preset.params();
@@ -709,42 +719,142 @@ mod tests {
         }
     }
 
-    /// Measure render time (run in release with
-    /// `cargo test --release --lib scene:: -- --ignored --nocapture`).
+    #[test]
+    #[ignore = "stage profiler: run with --release --ignored --nocapture"]
+    fn profile_stages() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        for &(w, h, s) in &[(160u32, 80u32, 2usize), (220, 185, 2), (320, 160, 2)] {
+            let p = params_wh(w, h);
+            let (t, seed) = (8.0f32, 1337u64);
+            let iw = w as usize * s;
+            let ih = h as usize * s;
+            for _ in 0..3 {
+                black_box(render(t, seed, &p));
+            }
+            let n = 20;
+            let mut mn = [f64::INFINITY; 6];
+            let mut sum = [0.0f64; 6];
+            // Full render for the same frame, for comparison.
+            let (mut r_min, mut r_sum) = (f64::INFINITY, 0.0f64);
+            for _ in 0..n {
+                let t0 = std::time::Instant::now();
+                black_box(render(t, seed, &p));
+                let dt = t0.elapsed().as_secs_f64() * 1e3;
+                r_min = r_min.min(dt);
+                r_sum += dt;
+            }
+            println!(
+                "profile {w}x{h} render-only: min {r_min:.2} ms  mean {:.2} ms",
+                r_sum / n as f64
+            );
+            for _ in 0..n {
+                let t0 = Instant::now();
+                let mut hdr = vec![0.0f32; iw * ih * 3];
+                grass::draw_blades(&mut hdr, iw, ih, t, seed, &p);
+                let t1 = Instant::now();
+                let mut lin = post::resolve(&hdr, w as usize, h as usize, s);
+                let t2 = Instant::now();
+                moon::draw_stars(&mut lin, w as usize, h as usize, t, seed);
+                grass::draw_canopy(&mut lin, w as usize, h as usize, t, seed, &p);
+                let t3 = Instant::now();
+                post::add_bloom(&mut lin, w as usize, h as usize, p.bloom);
+                let t4 = Instant::now();
+                moon::add_moons(&mut lin, w as usize, h as usize, t, &p);
+                let t5 = Instant::now();
+                let f = post::tonemap_to_frame(&lin, w, h, seed);
+                let t6 = Instant::now();
+                black_box(&f);
+                let d = [
+                    t1.duration_since(t0).as_secs_f64() * 1e3,
+                    t2.duration_since(t1).as_secs_f64() * 1e3,
+                    t3.duration_since(t2).as_secs_f64() * 1e3,
+                    t4.duration_since(t3).as_secs_f64() * 1e3,
+                    t5.duration_since(t4).as_secs_f64() * 1e3,
+                    t6.duration_since(t5).as_secs_f64() * 1e3,
+                ];
+                for i in 0..6 {
+                    mn[i] = mn[i].min(d[i]);
+                    sum[i] += d[i];
+                }
+            }
+            let f = |v: &[f64; 6]| {
+                [
+                    v[0] / n as f64,
+                    v[1] / n as f64,
+                    v[2] / n as f64,
+                    v[3] / n as f64,
+                    v[4] / n as f64,
+                    v[5] / n as f64,
+                ]
+            };
+            let a = f(&sum);
+            println!(
+                "profile {w}x{h} min:  blades {:.2}  resolve {:.2}  canopy {:.2}  bloom {:.2}  moons {:.2}  tonemap {:.2}  sum {:.2} ms",
+                mn[0],
+                mn[1],
+                mn[2],
+                mn[3],
+                mn[4],
+                mn[5],
+                mn.iter().sum::<f64>()
+            );
+            println!(
+                "profile {w}x{h} mean: blades {:.2}  resolve {:.2}  canopy {:.2}  bloom {:.2}  moons {:.2}  tonemap {:.2}  sum {:.2} ms",
+                a[0],
+                a[1],
+                a[2],
+                a[3],
+                a[4],
+                a[5],
+                a.iter().sum::<f64>()
+            );
+        }
+    }
+
+    /// Measure mature (t ~ 8 s) render time; run in release with
+    /// `cargo test --release --lib scene:: -- --ignored --nocapture`.
     #[test]
     #[ignore = "benchmark: run with --ignored --nocapture"]
     fn bench_frame_times() {
         use std::time::Instant;
-        let slow = if cfg!(debug_assertions) { 1.15 } else { 1.0 };
+        // 60 fps targets (release, single thread) with a dev-profile allowance.
+        let dev_allowance = if cfg!(debug_assertions) { 1.40 } else { 1.0 };
         for &(w, h, iters, budget) in &[
-            (160u32, 80u32, 60u32, 10.0f64),
-            (160u32, 90u32, 50u32, 10.0f64),
-            (220u32, 185u32, 30u32, 20.0f64),
-            (280u32, 130u32, 36u32, 25.0f64),
-            (320u32, 160u32, 24u32, 32.0f64),
+            (160u32, 80u32, 60u32, 6.0f64),
+            (160u32, 90u32, 50u32, 6.0f64),
+            (220u32, 185u32, 36u32, 12.0f64),
+            (240u32, 120u32, 40u32, 12.0f64),
+            (280u32, 130u32, 36u32, 14.0f64),
+            (320u32, 160u32, 28u32, 16.0f64),
         ] {
-            let budget = budget * slow;
+            let budget = budget * dev_allowance;
             let p = params_wh(w, h);
             for i in 0..5 {
-                std::hint::black_box(render(1.0 + i as f32 * 0.1, 99, &p));
+                std::hint::black_box(render(8.0 + i as f32 * 0.05, 99, &p));
             }
             let mut best = f64::INFINITY;
             let mut total = 0.0;
+            let mut samples = Vec::with_capacity(iters as usize);
             for i in 0..iters {
+                let t = 8.0 + (i % 7) as f32 * 0.137;
                 let t0 = Instant::now();
-                let f = render(0.5 + i as f32 * 0.137, 1234, &p);
+                let f = render(t, 1234, &p);
                 let dt = t0.elapsed().as_secs_f64() * 1000.0;
                 std::hint::black_box(&f);
                 total += dt;
                 best = best.min(dt);
+                samples.push(dt);
             }
+            samples.sort_by(f64::total_cmp);
             let avg = total / iters as f64;
+            let median = samples[samples.len() / 2];
             println!(
-                "scene bench {w}x{h}: avg {avg:.2} ms  best {best:.2} ms  (budget {budget:.0} ms)"
+                "scene bench {w}x{h} (mature): avg {avg:.2} ms  median {median:.2} ms  best {best:.2} ms  (budget {budget:.1} ms)"
             );
             assert!(
-                avg <= budget,
-                "frame time {avg:.2} ms exceeds budget {budget} ms"
+                median <= budget,
+                "{w}x{h}: median {median:.2} ms exceeds 60 fps budget {budget:.2} ms (avg {avg:.2})"
             );
         }
     }

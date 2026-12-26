@@ -46,8 +46,8 @@ pub(crate) fn resolve(src: &[f32], w: usize, h: usize, s: usize) -> Vec<f32> {
 
 /// Add soft bloom to an output-resolution linear buffer, in place.
 ///
-/// The bright-pass and both gaussian blurs run at half resolution; the result
-/// is bilinearly upsampled and added on top of `lin`.
+/// The bright-pass and both gaussian blurs run at half resolution; the
+/// combined result is bilinearly upsampled and added on top of `lin`.
 pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
     if amount <= 0.0 || w < 2 || h < 2 {
         return;
@@ -55,6 +55,7 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
     let bw = w.div_ceil(2);
     let bh = h.div_ceil(2);
     let n = bw * bh;
+    let inv_knee = 1.0 / BLOOM_KNEE;
 
     // Bright-pass at half resolution (2x2 box average per half-res pixel).
     let mut bright = vec![0.0f32; n * 3];
@@ -75,11 +76,13 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
                     let i = (y * w + x) * 3;
                     let (r, g, b) = (lin[i].max(0.0), lin[i + 1].max(0.0), lin[i + 2].max(0.0));
                     let m = r.max(g).max(b);
-                    let t = clamp((m - BLOOM_THRESHOLD) / BLOOM_KNEE, 0.0, 1.0);
-                    let wgt = t * t * (3.0 - 2.0 * t);
-                    acc[0] += r * wgt;
-                    acc[1] += g * wgt;
-                    acc[2] += b * wgt;
+                    if m > BLOOM_THRESHOLD {
+                        let t = clamp((m - BLOOM_THRESHOLD) * inv_knee, 0.0, 1.0);
+                        let wgt = t * t * (3.0 - 2.0 * t);
+                        acc[0] += r * wgt;
+                        acc[1] += g * wgt;
+                        acc[2] += b * wgt;
+                    }
                     cnt += 1.0;
                 }
             }
@@ -99,9 +102,14 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
     gaussian_blur(&bright, &mut tmp, &mut tight, bw, bh, sigma_tight);
     gaussian_blur(&bright, &mut tmp, &mut wide, bw, bh, sigma_wide);
 
-    let inv_scale = BLOOM_GAIN * amount;
+    // Combine the two scales once at half resolution, then upsample a single
+    // buffer with bilinear filtering.
     let tw = TIGHT_WEIGHT;
     let ww = WIDE_WEIGHT;
+    let inv_scale = BLOOM_GAIN * amount;
+    for i in 0..n * 3 {
+        tight[i] = (tight[i] * tw + wide[i] * ww) * inv_scale;
+    }
     let max_x = (bw - 1) as f32;
     let max_y = (bh - 1) as f32;
     for y in 0..h {
@@ -114,7 +122,6 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
             let x0 = hx.floor() as usize;
             let x1 = (x0 + 1).min(bw - 1);
             let fx = hx - x0 as f32;
-
             let i00 = (y0 * bw + x0) * 3;
             let i10 = (y0 * bw + x1) * 3;
             let i01 = (y1 * bw + x0) * 3;
@@ -123,11 +130,7 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
             for c in 0..3 {
                 let t0 = tight[i00 + c] + (tight[i10 + c] - tight[i00 + c]) * fx;
                 let t1 = tight[i01 + c] + (tight[i11 + c] - tight[i01 + c]) * fx;
-                let tv = t0 + (t1 - t0) * fy;
-                let w0 = wide[i00 + c] + (wide[i10 + c] - wide[i00 + c]) * fx;
-                let w1 = wide[i01 + c] + (wide[i11 + c] - wide[i01 + c]) * fx;
-                let wv = w0 + (w1 - w0) * fy;
-                lin[o + c] += (tv * tw + wv * ww) * inv_scale;
+                lin[o + c] += t0 + (t1 - t0) * fy;
             }
         }
     }
@@ -135,55 +138,122 @@ pub(crate) fn add_bloom(lin: &mut [f32], w: usize, h: usize, amount: f32) {
 
 /// Separable gaussian blur of a 3-channel RGB f32 buffer with clamped edges.
 fn gaussian_blur(src: &[f32], tmp: &mut [f32], dst: &mut [f32], w: usize, h: usize, sigma: f32) {
-    let radius = ((2.6 * sigma).ceil() as usize).max(1);
-    let mut kernel = vec![0.0f32; radius * 2 + 1];
+    const MAX_RADIUS: usize = 64;
+    let radius = ((2.6 * sigma).ceil() as usize).clamp(1, MAX_RADIUS);
+    let mut kernel = [0.0f32; MAX_RADIUS * 2 + 1];
+    let klen = radius * 2 + 1;
     let inv = 1.0 / (2.0 * sigma * sigma);
     let mut sum = 0.0f32;
-    for (i, k) in kernel.iter_mut().enumerate() {
+    for (i, k) in kernel.iter_mut().take(klen).enumerate() {
         let d = i as f32 - radius as f32;
         *k = (-d * d * inv).exp();
         sum += *k;
     }
     let inv_sum = 1.0 / sum;
-    for k in &mut kernel {
+    for k in kernel.iter_mut().take(klen) {
         *k *= inv_sum;
     }
+    let kern = &kernel[..klen];
 
     // Horizontal: src -> tmp.
     for y in 0..h {
         let row = y * w;
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sx =
-                    (x as isize + ki as isize - radius as isize).clamp(0, w as isize - 1) as usize;
-                let i = (row + sx) * 3;
-                acc[0] += src[i] * kv;
-                acc[1] += src[i + 1] * kv;
-                acc[2] += src[i + 2] * kv;
+        if w > radius * 2 {
+            // Left border.
+            for x in 0..radius {
+                let mut acc = [0.0f32; 3];
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let sx = (x + ki).saturating_sub(radius);
+                    let i = (row + sx) * 3;
+                    acc[0] += src[i] * kv;
+                    acc[1] += src[i + 1] * kv;
+                    acc[2] += src[i + 2] * kv;
+                }
+                let o = (row + x) * 3;
+                tmp[o] = acc[0];
+                tmp[o + 1] = acc[1];
+                tmp[o + 2] = acc[2];
             }
-            let o = (row + x) * 3;
-            tmp[o] = acc[0];
-            tmp[o + 1] = acc[1];
-            tmp[o + 2] = acc[2];
+            // Interior: no clamping.
+            for x in radius..w - radius {
+                let mut acc = [0.0f32; 3];
+                let base = (row + x - radius) * 3;
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let i = base + ki * 3;
+                    acc[0] += src[i] * kv;
+                    acc[1] += src[i + 1] * kv;
+                    acc[2] += src[i + 2] * kv;
+                }
+                let o = (row + x) * 3;
+                tmp[o] = acc[0];
+                tmp[o + 1] = acc[1];
+                tmp[o + 2] = acc[2];
+            }
+            // Right border.
+            for x in w - radius..w {
+                let mut acc = [0.0f32; 3];
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let sx = (x + ki - radius).min(w - 1);
+                    let i = (row + sx) * 3;
+                    acc[0] += src[i] * kv;
+                    acc[1] += src[i + 1] * kv;
+                    acc[2] += src[i + 2] * kv;
+                }
+                let o = (row + x) * 3;
+                tmp[o] = acc[0];
+                tmp[o + 1] = acc[1];
+                tmp[o + 2] = acc[2];
+            }
+        } else {
+            for x in 0..w {
+                let mut acc = [0.0f32; 3];
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let sx = (x + ki).saturating_sub(radius).min(w - 1);
+                    let i = (row + sx) * 3;
+                    acc[0] += src[i] * kv;
+                    acc[1] += src[i + 1] * kv;
+                    acc[2] += src[i + 2] * kv;
+                }
+                let o = (row + x) * 3;
+                tmp[o] = acc[0];
+                tmp[o + 1] = acc[1];
+                tmp[o + 2] = acc[2];
+            }
         }
     }
     // Vertical: tmp -> dst.
     for y in 0..h {
-        for x in 0..w {
-            let mut acc = [0.0f32; 3];
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sy =
-                    (y as isize + ki as isize - radius as isize).clamp(0, h as isize - 1) as usize;
-                let i = (sy * w + x) * 3;
-                acc[0] += tmp[i] * kv;
-                acc[1] += tmp[i + 1] * kv;
-                acc[2] += tmp[i + 2] * kv;
+        let interior = h > radius * 2 && y >= radius && y < h - radius;
+        if interior {
+            for x in 0..w {
+                let mut acc = [0.0f32; 3];
+                let base = (y - radius) * w + x;
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let i = (base + ki * w) * 3;
+                    acc[0] += tmp[i] * kv;
+                    acc[1] += tmp[i + 1] * kv;
+                    acc[2] += tmp[i + 2] * kv;
+                }
+                let o = (y * w + x) * 3;
+                dst[o] = acc[0];
+                dst[o + 1] = acc[1];
+                dst[o + 2] = acc[2];
             }
-            let o = (y * w + x) * 3;
-            dst[o] = acc[0];
-            dst[o + 1] = acc[1];
-            dst[o + 2] = acc[2];
+        } else {
+            for x in 0..w {
+                let mut acc = [0.0f32; 3];
+                for (ki, &kv) in kern.iter().enumerate() {
+                    let sy = (y + ki).saturating_sub(radius).min(h - 1);
+                    let i = (sy * w + x) * 3;
+                    acc[0] += tmp[i] * kv;
+                    acc[1] += tmp[i + 1] * kv;
+                    acc[2] += tmp[i + 2] * kv;
+                }
+                let o = (y * w + x) * 3;
+                dst[o] = acc[0];
+                dst[o + 1] = acc[1];
+                dst[o + 2] = acc[2];
+            }
         }
     }
 }
@@ -209,7 +279,21 @@ pub(crate) fn srgb_encode(v: f32) -> f32 {
 }
 
 /// Tonemap, sRGB-encode and dither a linear buffer into an 8-bit frame.
+///
+/// Uses one combined tonemap+sRGB lookup table indexed by `sqrt(x)` (fine
+/// resolution in the shadows, saturating cleanly in the highlights) plus a
+/// 1-LSB dither.
 pub(crate) fn tonemap_to_frame(lin: &[f32], w: u32, h: u32, seed: u64) -> Frame {
+    const LUT_N: usize = 1024;
+    const X0: f32 = 0.003;
+    const XMAX: f32 = 8.0;
+    let lut: [f32; LUT_N + 1] = std::array::from_fn(|i| {
+        let t = i as f32 / LUT_N as f32;
+        let x = X0 + t * t * (XMAX - X0);
+        srgb_encode(tonemap(x)) * 255.0
+    });
+    let inv_range = 1.0 / (XMAX - X0);
+    let nf = LUT_N as f32;
     let mut frame = Frame::new(w, h);
     let wu = w as usize;
     let pixels = frame.pixels_mut();
@@ -219,9 +303,21 @@ pub(crate) fn tonemap_to_frame(lin: &[f32], w: u32, h: u32, seed: u64) -> Frame 
             let d = hash3_01(x as i32, y as i32, seed);
             let mut out = [0u8; 3];
             for c in 0..3 {
-                let v = tonemap(lin[i + c]);
-                let s = srgb_encode(v) * 255.0 + (d[c] - 0.5);
-                out[c] = s.round().clamp(0.0, 255.0) as u8;
+                let xv = lin[i + c];
+                let s = if xv <= 0.0 {
+                    0.0
+                } else if xv < X0 {
+                    // Cubic Taylor of 1 - e^-x; sRGB is linear this close to 0.
+                    let y = xv - 0.5 * xv * xv + xv * xv * xv * (1.0 / 6.0);
+                    y * 12.92 * 255.0
+                } else {
+                    let u = ((xv.min(XMAX) - X0) * inv_range).sqrt() * nf;
+                    let idx = (u as usize).min(LUT_N - 1);
+                    let frac = u - idx as f32;
+                    lut[idx] + (lut[idx + 1] - lut[idx]) * frac
+                };
+                let sd = s + (d[c] - 0.5);
+                out[c] = sd.round().clamp(0.0, 255.0) as u8;
             }
             pixels[y * wu + x] = Rgb::new(out[0], out[1], out[2]);
         }
@@ -299,9 +395,22 @@ mod tests {
         let f2 = tonemap_to_frame(&lin2, 4, 2, 5);
         assert!(f2.pixel(0, 0).r >= 250);
         let p = f2.pixel(2, 1);
-        assert!(p.g > 180 && p.g < 225);
+        assert!(p.g > 180 && p.g < 225, "smoke green {p:?}");
         // Deterministic.
         let f3 = tonemap_to_frame(&lin2, 4, 2, 5);
         assert_eq!(f2, f3);
+        // LUT accuracy across the range (ignoring the +/-0.5 dither).
+        for i in 0..300 {
+            let x = i as f32 * 0.03;
+            let mut l = vec![x; 3];
+            let fr = tonemap_to_frame(&l, 1, 1, 7);
+            let got = fr.pixel(0, 0).g as f32;
+            let want = srgb_encode(tonemap(x)) * 255.0;
+            assert!(
+                (got - want).abs() <= 1.0,
+                "lut mismatch at x={x}: got {got} want {want}"
+            );
+            l.clear();
+        }
     }
 }

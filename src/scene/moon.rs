@@ -49,14 +49,14 @@ pub(crate) fn draw_stars(hdr: &mut [f32], iw: usize, ih: usize, t: f32, seed: u6
     let iw_f = iw as f32;
     let ih_f = ih as f32;
     let mut rng = Rng::new(mix64(seed ^ STAR_SALT));
-    let n = 18;
+    let n = 14;
     let sigma = (0.0013 * ih_f).max(0.62);
     let rad = 3.0 * sigma;
     let inv = 1.0 / (2.0 * sigma * sigma);
     for _ in 0..n {
         let x = rng.range(0.07, 0.93) * iw_f;
         let y = rng.range(0.045, 0.575) * ih_f;
-        let base = rng.range(0.0010, 0.0050);
+        let base = rng.range(0.0004, 0.0022);
         let k = 2.0 + (rng.next_f32() * 7.0).floor();
         let ph = rng.next_f32();
         let tw = 0.72 + 0.28 * (TAU * (k * f40 + ph)).sin();
