@@ -275,7 +275,10 @@ mod tests {
     fn preset_names_roundtrip_and_alias() {
         for preset in Preset::ALL {
             assert_eq!(Preset::from_name(preset.name()), Some(preset));
-            assert_eq!(Preset::from_name(&preset.name().to_uppercase()), Some(preset));
+            assert_eq!(
+                Preset::from_name(&preset.name().to_uppercase()),
+                Some(preset)
+            );
         }
         assert_eq!(Preset::from_name(" Default "), Some(Preset::Reference));
         assert_eq!(Preset::from_name("nope"), None);
@@ -284,9 +287,11 @@ mod tests {
 
     #[test]
     fn presets_differ_and_preserve_dimensions() {
-        let mut p = SceneParams::default();
-        p.width = 33;
-        p.height = 44;
+        let mut p = SceneParams {
+            width: 33,
+            height: 44,
+            ..SceneParams::default()
+        };
         let mut seen = Vec::new();
         for preset in Preset::ALL {
             preset.apply(&mut p);
@@ -297,22 +302,26 @@ mod tests {
         assert_ne!(seen[0], seen[1]);
         assert_ne!(seen[1], seen[2]);
         assert_ne!(seen[2], seen[3]);
-        let mut bloom = Preset::Bloom.params();
-        bloom.width = 33;
-        bloom.height = 44;
+        let bloom = SceneParams {
+            width: 33,
+            height: 44,
+            ..Preset::Bloom.params()
+        };
         assert_eq!(p, bloom);
     }
 
     #[test]
     fn normalization_clamps_and_sanitizes() {
-        let mut p = SceneParams::default();
-        p.width = 99_999;
-        p.height = 0;
-        p.moon_size = 100.0;
-        p.density = f32::NAN;
-        p.wind_bias = f32::NEG_INFINITY;
-        p.glow = -5.0;
-        p.bloom = f32::INFINITY;
+        let p = SceneParams {
+            width: 99_999,
+            height: 0,
+            moon_size: 100.0,
+            density: f32::NAN,
+            wind_bias: f32::NEG_INFINITY,
+            glow: -5.0,
+            bloom: f32::INFINITY,
+            ..SceneParams::default()
+        };
         let n = p.normalized();
         assert_eq!(n.width, MAX_DIMENSION);
         assert_eq!(n.height, 0);
