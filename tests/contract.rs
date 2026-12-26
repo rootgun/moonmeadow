@@ -2,9 +2,9 @@
 //! The verifier agent owns this directory and expands these into the full suite.
 
 use moonmeadow::config::Config;
+use moonmeadow::scene::growth_coverage;
 use moonmeadow::term::{DiffEncoder, frame_to_cells};
 use moonmeadow::{Frame, Preset, SceneParams, render};
-use moonmeadow::scene::growth_coverage;
 
 fn reference_at(t: f32) -> Frame {
     let params = SceneParams::default();
@@ -27,9 +27,18 @@ fn render_produces_a_lit_meadow_and_red_moons() {
         }
     }
     let total = frame.pixels().len();
-    assert!(green * 100 / total >= 15, "expected a lush meadow, got {green}/{total} green pixels");
-    assert!(red >= 20, "expected two glowing red moons, got {red} red pixels");
-    assert!(frame.pixel(2, 2).luma() < 24, "top-left sky should stay near black");
+    assert!(
+        green * 100 / total >= 15,
+        "expected a lush meadow, got {green}/{total} green pixels"
+    );
+    assert!(
+        red >= 20,
+        "expected two glowing red moons, got {red} red pixels"
+    );
+    assert!(
+        frame.pixel(2, 2).luma() < 24,
+        "top-left sky should stay near black"
+    );
 }
 
 #[test]
@@ -51,9 +60,11 @@ fn render_is_deterministic_in_t_seed_and_params() {
 
 #[test]
 fn render_respects_requested_dimensions() {
-    let mut params = SceneParams::default();
-    params.width = 33;
-    params.height = 17;
+    let mut params = SceneParams {
+        width: 33,
+        height: 17,
+        ..SceneParams::default()
+    };
     let frame = render(8.0, 7, &params);
     assert_eq!((frame.width(), frame.height()), (33, 17));
     assert_eq!(frame.pixels().len(), 33 * 17);
@@ -71,8 +82,14 @@ fn growth_is_monotonic_and_reaches_maturity() {
     for step in 0..=40 {
         let t = step as f32 * 0.25;
         let c = growth_coverage(t, &params);
-        assert!((0.0..=1.0).contains(&c), "coverage out of range at t={t}: {c}");
-        assert!(c + 1e-6 >= prev, "growth must not shrink at t={t}: {prev} -> {c}");
+        assert!(
+            (0.0..=1.0).contains(&c),
+            "coverage out of range at t={t}: {c}"
+        );
+        assert!(
+            c + 1e-6 >= prev,
+            "growth must not shrink at t={t}: {prev} -> {c}"
+        );
         prev = c;
     }
     assert!(growth_coverage(8.0, &params) >= 0.98);
@@ -97,7 +114,10 @@ fn half_block_encoder_basics() {
     let mut enc = DiffEncoder::new(2, 1);
     let first = enc.render(&frame);
     assert!(!first.is_empty());
-    assert!(enc.render(&frame).is_empty(), "unchanged frame must emit nothing");
+    assert!(
+        enc.render(&frame).is_empty(),
+        "unchanged frame must emit nothing"
+    );
 }
 
 #[test]
