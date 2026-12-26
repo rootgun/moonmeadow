@@ -13,13 +13,15 @@ Built in Rust as a full-screen live TUI in the spirit of `cmatrix` / `btop`:
 
 ## Features
 
-- **Procedural scene, deterministic in `(t, seed, params)`** — sky, twin
-  anti-aliased red crescents with soft halo, rolling horizon, dense curved grass
-  blades with perspective, wind gusts, drifting light pool, glowing tips,
-  pollen motes and bloom.
+- **Procedural scene, deterministic in `(t, seed, params)`** — black void,
+  two clean saturated-red crescents (`)` shape, no halo ring, aspect-invariant
+  placement), rolling horizon and a lush three-layer meadow: dense curved
+  grass blades with feathery plumes, wind gusts, a drifting pool of light,
+  elongated glints along blades and bloom. No round particles or sprites —
+  every sparkle is light on the grass itself.
 - **Growth is the main animation** — the field sprouts from the soil in a
   wave, matures in about 6 seconds (scaled by `growth_speed`), then keeps
-  swaying, pulsing and glowing indefinitely.
+  swaying, glinting and pulsing indefinitely.
 - **Fast terminal output** — each cell packs two vertical pixels into a
   `▀`/`█` glyph; only changed cells are re-emitted, wrapped in synchronized
   update markers (`DEC 2026`) so there is no tearing or flicker.
@@ -89,7 +91,8 @@ Editable params: `moon_size`, `moon_glow`, `density`, `grass_height`,
 | `tempest` | Strong fast gusts (`wind_sway = 1.95`, `wind_speed = 1.9`), faster growth, stronger light sweep |
 | `bloom` | Bigger, brighter moons, heavy bioluminescent glow and bloom |
 
-Preset names are case-insensitive on the CLI; `default` is an alias for
+Preset names are case-insensitive on the CLI; in `config.toml` (and when
+resolving presets internally) `default` is also accepted as an alias for
 `reference`.
 
 ## Configuration
@@ -185,18 +188,22 @@ moonmeadow [OPTIONS]
 - `src/params.rs` — `SceneParams` with range constants, normalization and
   presets (`Preset`).
 - `src/scene/**` — pure deterministic renderer:
-  - seeded SplitMix64/xoshiro PRNG + hash/value noise (no global state, no
+  - seeded SplitMix64 PRNG + integer hash/value noise (no global state, no
     clock);
-  - SDF crescents (`)` shape: outer disc minus an offset cut-out disc) with
-    anti-aliased edges, shaded body and red halo;
-  - rolling horizon, ground haze, perspective grass made of wind-bent curved
-    blade splats, glowing tips/seed heads, drifting pollen and a travelling
-    light pool;
-  - stagger-eased growth: each blade has a delay and duration, tips ignite
-    late, `growth_coverage(t, params)` is the closed-form mean growth used by
-    tests and reaches 1.0 at maturity (~6 s / `growth_speed`);
-  - linear-light float accumulation → downsample → separable bloom → filmic
-    tonemap → sRGB 8-bit.
+  - crisp crescent SDFs (outer disc minus an offset cut-out disc, flat
+    saturated red, analytic AA, tight crescent-hugging rim glow scaled by
+    `moon_glow`, no disc/ring artifact) placed relative to the frame centre
+    by height so the pair keeps its gap at any aspect ratio;
+  - rolling horizon, dark-green turf and ridge haze, three layers of
+    perspective grass (fringe, understory, long swept main blades with
+    feathery plumes) with wind-bent polyline splats, and purely elongated
+    glints along blades inside the travelling ~1.9 s light pool;
+  - stagger-eased growth: each blade has a delay and duration, plumes and
+    glints emerge with maturity, `growth_coverage(t, params)` is the
+    closed-form mean growth used by tests and reaches 1.0 at maturity
+    (~6 s / `growth_speed`);
+  - 2× supersampled linear-light float accumulation → resolve → separable
+    bloom → filmic tonemap → sRGB 8-bit + hash dither.
 - `src/term/encoder.rs` — `frame_to_cells` (2 pixel rows per cell; equal
   pixels collapse to `█`) and `DiffEncoder`: row-major diff against the
   previous cell grid, synchronized update markers `ESC[?2026h…l`, cursor moves
@@ -240,25 +247,32 @@ Test coverage highlights:
   scaling, frame-level green energy growth (sprouts → growing → mature) and
   continuing motion after maturity.
 - `tests/config.rs`, `tests/cli.rs`, `tests/golden.rs` — config semantics,
-  CLI/exit codes/headless PNG, six golden PNG frames with tolerance and
-  black/blank-image guards.
+  CLI/exit codes/headless PNG, seven golden PNG frames (growth stages, seeds,
+  presets, square aspect) with tolerance and black/blank-image guards.
+- `tests/aspect.rs` — independent moon-pair layout check over six aspect
+  ratios (two distinct crescents, visible gap, height-anchored centres).
 - `tests/perf.rs`, `benches/render.rs` — release frame timing.
 
 ### Performance
 
 Measured on the development machine (release, single thread, full frame
-including bloom/tonemap; see `cargo bench` for the fresh table):
+including bloom/tonemap; numbers from `cargo bench`, which varies with machine
+load):
 
 | Frame (pixels) | Typical terminal | Mean render |
 | --- | --- | --- |
-| 120×72 | 120×36 cells | ~1.5 ms (≈650 fps) |
-| 160×80 | 80×40 cells | ~2 ms (≈450–500 fps) |
-| 240×120 | 120×60 cells | ~4–5 ms (≈200–240 fps) |
-| 320×160 | 160×80 cells | ~7–9 ms (≈110–140 fps) |
+| 120×72 | 120×36 cells | 2.1–3.2 ms (≈310–480 fps) |
+| 160×80 | 160×40 cells | 2.9–4.4 ms (≈230–350 fps) |
+| 240×120 | 240×60 cells | 5.8–8.5 ms (≈120–175 fps) |
+| 320×160 | 320×80 cells | 9.9–14.3 ms (≈70–100 fps) |
 
 The live loop targets 30–60 fps by default (`--fps`, default 60), so frame
-time is comfortably below budget; the ANSI diff path adds well under a
-millisecond at 160×80.
+time is comfortably below budget even on large terminals; the full live path
+(render + half-block conversion + diff encode) measures ≈3.0 ms/frame at
+160×80 and ≈6.0 ms/frame at 240×120, emitting ≈16–36 KB/frame of ANSI while
+grass and light are moving (unchanged frames emit zero bytes). The ignored
+release perf test (`cargo test --release --test perf -- --ignored --nocapture`)
+reports ≈4 ms median at 160×80 (≈240 fps).
 
 ### Project agents
 
