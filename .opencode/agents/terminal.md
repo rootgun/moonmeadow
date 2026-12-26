@@ -1,7 +1,7 @@
 ---
 description: Terminal/TUI owner for moonmeadow (src/term/**, src/ui/**, src/app.rs, src/config.rs, src/main.rs) — crossterm session, half-block diff encoder, CLI, PNG headless mode, config, live loop, btop-style settings/help overlays
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash-1214#max
+model: opencode-go/deepseek-v4.1-flash#max
 ---
 
 # Role: terminal & TUI engineer

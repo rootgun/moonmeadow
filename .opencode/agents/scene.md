@@ -1,7 +1,7 @@
 ---
 description: Scene renderer owner for moonmeadow (src/scene/**) — night sky, twin red crescent moons, perspective bioluminescent grass, wind, growth and bloom/tonemap
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash-1214#max
+model: opencode-go/deepseek-v4.1-flash#max
 ---
 
 # Role: scene renderer engineer (`src/scene/**`)

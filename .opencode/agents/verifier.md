@@ -1,7 +1,7 @@
 ---
 description: Verifier for moonmeadow (tests/**, benches/**, tests/fixtures/**) — golden PNG frames with tolerance, determinism, encoder/ANSI round-trip, config, growth, CLI, perf measurement and independent review
 mode: subagent
-model: opencode-go/deepseek-v4.1-flash-1214#max
+model: opencode-go/deepseek-v4.1-flash#max
 ---
 
 # Role: verification engineer & independent reviewer
