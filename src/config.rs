@@ -333,10 +333,9 @@ mod tests {
             fps: 1,
             hud: false,
             preset: "  Breeze  ".to_string(),
-            scene: {
-                let mut s = SceneParams::default();
-                s.glow = 99.0;
-                s
+            scene: SceneParams {
+                glow: 99.0,
+                ..SceneParams::default()
             },
         };
         cfg.normalize();
@@ -376,11 +375,10 @@ mod tests {
             fps: 30,
             hud: false,
             preset: "custom".to_string(),
-            scene: {
-                let mut s = SceneParams::default();
-                s.density = 1.5;
-                s.wind_bias = -0.4;
-                s
+            scene: SceneParams {
+                density: 1.5,
+                wind_bias: -0.4,
+                ..SceneParams::default()
             },
         };
         let text = cfg.to_toml();
@@ -425,12 +423,11 @@ mod tests {
             fps: 0,
             hud: true,
             preset: "   ".to_string(),
-            scene: {
-                let mut s = SceneParams::default();
-                s.density = f32::NAN;
-                s.glow = 123.0;
-                s.width = 999_999;
-                s
+            scene: SceneParams {
+                density: f32::NAN,
+                glow: 123.0,
+                width: 999_999,
+                ..SceneParams::default()
             },
         };
         let back = Config::from_toml(&dirty.to_toml()).unwrap();
@@ -442,9 +439,11 @@ mod tests {
     #[test]
     fn preset_scene_roundtrip_via_full_config() {
         for preset in Preset::ALL {
-            let mut cfg = Config::default();
-            cfg.preset = preset.name().to_string();
-            cfg.scene = preset.params();
+            let cfg = Config {
+                preset: preset.name().to_string(),
+                scene: preset.params(),
+                ..Config::default()
+            };
             let back = Config::from_toml(&cfg.to_toml()).unwrap();
             assert_eq!(back, cfg);
         }
@@ -489,10 +488,9 @@ mod tests {
             fps: 24,
             hud: false,
             preset: "custom".to_string(),
-            scene: {
-                let mut s = SceneParams::default();
-                s.bloom = 1.7;
-                s
+            scene: SceneParams {
+                bloom: 1.7,
+                ..SceneParams::default()
             },
         };
         cfg.normalize();

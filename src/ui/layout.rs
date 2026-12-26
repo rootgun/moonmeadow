@@ -356,7 +356,7 @@ mod tests {
             assert_eq!(p.remaining(), 0);
         }
         assert_eq!(row_text(&cells, cols, 1), "  abc ");
-        let c = cells[1 * cols as usize + 2];
+        let c = cells[cols as usize + 2];
         assert_eq!(c.ch, 'a');
         assert_eq!(c.fg, ACCENT);
         assert_eq!(c.bg, PANEL_BG);

@@ -448,7 +448,6 @@ fn draw_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::Preset;
 
     fn grid(cols: u16, rows: u16) -> Vec<Cell> {
         vec![Cell::blank(Rgb::BLACK); cols as usize * rows as usize]
@@ -616,9 +615,11 @@ mod tests {
 
     #[test]
     fn slider_fill_and_labels_follow_scene_values() {
-        let mut scene = SceneParams::default();
-        scene.moon_size = 2.0; // upper bound -> full slider
-        scene.wind_bias = -1.0;
+        let scene = SceneParams {
+            moon_size: 2.0, // upper bound -> full slider
+            wind_bias: -1.0,
+            ..SceneParams::default()
+        };
         let mut cells = grid(80, 24);
         draw(&mut cells, 80, 24, &view(&scene, "Custom"));
         let text = all_text(&cells);

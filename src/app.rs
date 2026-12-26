@@ -638,12 +638,13 @@ mod tests {
 
     #[test]
     fn app_new_applies_config_and_dimensions() {
-        let mut cfg = Config::default();
-        cfg.seed = 77;
-        cfg.fps = 30;
-        cfg.hud = false;
-        cfg.preset = "breeze".into();
-        cfg.scene = Preset::Breeze.params();
+        let cfg = Config {
+            seed: 77,
+            fps: 30,
+            hud: false,
+            preset: "breeze".into(),
+            scene: Preset::Breeze.params(),
+        };
         let path = PathBuf::from("/tmp/does-not-matter.toml");
         let app = App::new(&cfg, path, 40, 12);
         assert_eq!(app.seed, 77);
@@ -663,8 +664,10 @@ mod tests {
 
     #[test]
     fn unknown_preset_in_config_is_treated_as_custom() {
-        let mut cfg = Config::default();
-        cfg.preset = "custom".into();
+        let cfg = Config {
+            preset: "custom".into(),
+            ..Config::default()
+        };
         let app = App::new(&cfg, PathBuf::from("/tmp/x.toml"), 20, 5);
         assert_eq!(app.preset, None);
         assert_eq!(app.preset_label(), "Custom");
@@ -979,8 +982,10 @@ mod tests {
     #[test]
     fn save_writes_config_and_shows_status_in_settings() {
         let (dir, path) = temp_path("save");
-        let mut cfg = Config::default();
-        cfg.seed = 555;
+        let cfg = Config {
+            seed: 555,
+            ..Config::default()
+        };
         // Large enough to show all 13 settings rows at once (preset + sliders + HUD).
         let mut app = App::new(&cfg, path.clone(), 80, 24);
         // `w` outside settings is ignored.
@@ -1121,8 +1126,10 @@ mod tests {
         );
 
         // HUD off by config, then toggled on in settings.
-        let mut cfg = Config::default();
-        cfg.hud = false;
+        let cfg = Config {
+            hud: false,
+            ..Config::default()
+        };
         let mut app = App::new(
             &cfg,
             PathBuf::from("/tmp/moonmeadow-app-test-unused.toml"),

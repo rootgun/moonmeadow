@@ -137,8 +137,9 @@ mod tests {
             assert_eq!(c.bg, PANEL_BG, "x={x}");
         }
         // Earlier rows are untouched.
-        for i in 0..((rows - 1) as usize * cols as usize) {
-            assert_eq!(cells[i], Cell::blank(Rgb::BLACK));
+        let scene_len = (rows - 1) as usize * cols as usize;
+        for cell in &cells[..scene_len] {
+            assert_eq!(*cell, Cell::blank(Rgb::BLACK));
         }
         // Accent name is actually coloured accent.
         let m = cells[(rows - 1) as usize * cols as usize + 1];
